@@ -6436,7 +6436,71 @@ pub mod audio {
         userdata: *mut c_void,
     ) -> Option<AudioStream> {
         // SAFETY: the caller's obligation.
-        unsafe { open_device(DEFAULT_RECORDING, spec, callback, userdata) }
+        unsafe { open_device(recording_device(), spec, callback, userdata) }
+    }
+
+    /// Part of the name of the recording device to use in place of SDL's
+    /// default. SDL's PipeWire backend lists no virtual source, so when the
+    /// host's default is one (a filter such as EasyEffects) it falls back to
+    /// the first device it has, which can be a webcam's microphone.
+    const INPUT_CHOICE_VARIABLE: &str = "ROSEMARY_AUDIO_INPUT";
+
+    /// The first recording device whose name contains `ROSEMARY_AUDIO_INPUT`,
+    /// ignoring case, or SDL's default.
+    fn recording_device() -> u32 {
+        let Some(choice) = std::env::var(INPUT_CHOICE_VARIABLE)
+            .ok()
+            .filter(|choice| !choice.trim().is_empty())
+        else {
+            return DEFAULT_RECORDING;
+        };
+        match pick(&choice, &recording_devices()) {
+            Some(id) => id,
+            None => {
+                static TOLD: std::sync::Once = std::sync::Once::new();
+                TOLD.call_once(|| {
+                    eprintln!(
+                        "rosemary: no recording device's name contains {INPUT_CHOICE_VARIABLE}={choice:?}; using the default"
+                    )
+                });
+                DEFAULT_RECORDING
+            }
+        }
+    }
+
+    fn pick(choice: &str, devices: &[(u32, String)]) -> Option<u32> {
+        let choice = choice.trim().to_lowercase();
+        devices
+            .iter()
+            .find(|(_, name)| name.to_lowercase().contains(&choice))
+            .map(|&(id, _)| id)
+    }
+
+    fn recording_devices() -> Vec<(u32, String)> {
+        if !init_audio() {
+            return Vec::new();
+        }
+        let Some(api) = api() else {
+            return Vec::new();
+        };
+        let (Some(get), Some(free)) = (api.SDL_GetAudioRecordingDevices, api.SDL_free) else {
+            return Vec::new();
+        };
+        let mut count: c_int = 0;
+        // SAFETY: SDL writes the count and returns an array of that many ids
+        // from its own allocator, freed after they are copied.
+        let ids = unsafe {
+            let ids = get(&mut count);
+            if ids.is_null() {
+                return Vec::new();
+            }
+            let copied = std::slice::from_raw_parts(ids, count.max(0) as usize).to_vec();
+            free(ids.cast());
+            copied
+        };
+        ids.into_iter()
+            .filter_map(|id| Some((id, name_of(id)?)))
+            .collect()
     }
 
     /// # Safety
@@ -6465,7 +6529,7 @@ pub mod audio {
 
     /// What the default recording device is actually running at.
     pub fn recording_format() -> Option<AudioSpec> {
-        format_of(DEFAULT_RECORDING)
+        format_of(recording_device())
     }
 
     fn format_of(device: u32) -> Option<AudioSpec> {
@@ -6563,7 +6627,7 @@ pub mod audio {
 
     /// The default recording device's name.
     pub fn recording_name() -> Option<String> {
-        name_of(DEFAULT_RECORDING)
+        name_of(recording_device())
     }
 
     fn name_of(device: u32) -> Option<String> {
@@ -6661,6 +6725,22 @@ pub mod audio {
             return 0;
         };
         unsafe { f(stream) }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_recording_device_is_picked_by_part_of_its_name_ignoring_case() {
+            let devices = [
+                (22, "USB PHY 2.0 Mono".to_string()),
+                (30, "Áudio interno Estéreo analógico".to_string()),
+            ];
+            assert_eq!(pick("ÁUDIO INTERNO", &devices), Some(30));
+            assert_eq!(pick(" usb ", &devices), Some(22));
+            assert_eq!(pick("HyperX", &devices), None);
+        }
     }
 }
 
