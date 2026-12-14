@@ -1,4 +1,5 @@
 mod corners;
+mod frame_stats;
 mod overlay;
 mod present;
 mod scene;
@@ -331,8 +332,6 @@ struct Swapchain {
     /// been submitted. Failure requires retiring this swapchain, not simply
     /// resetting a fence and reusing the signaled acquisition semaphore.
     acquired_unsubmitted: Option<(vk::Semaphore, vk::Fence)>,
-    /// The `ROSEMARY_OVERLAY_IMAGE` picture as uploaded for this swapchain.
-    overlay: Option<UploadedOverlay>,
     #[cfg(test)]
     injected_recovery_error: Option<vk::Result>,
     #[cfg(test)]
@@ -835,6 +834,10 @@ struct Frame {
     backing: Option<Arc<BackingImageLease>>,
     /// Retained scene source images referenced by the GPU command buffer.
     scene_reads: Vec<Arc<BackingImageLease>>,
+    /// Each overlay picture as this slot last copied it. Per slot, so a new
+    /// picture replaces a buffer only once this slot's fence has passed,
+    /// with no wait for the frames other slots have in flight.
+    overlays: [Option<UploadedOverlay>; overlay::SLOTS.len()],
 }
 
 /// An overlay picture in a buffer the frames copy from, and what it was made
@@ -4985,6 +4988,7 @@ impl Swapchain {
                 source: None,
                 backing: None,
                 scene_reads: Vec::new(),
+                overlays: [const { None }; overlay::SLOTS.len()],
             });
         }
         drop(wsi);
@@ -5069,7 +5073,6 @@ impl Swapchain {
             #[cfg(test)]
             injected_queue_submit_error: None,
             acquired_unsubmitted: None,
-            overlay: None,
             #[cfg(test)]
             injected_recovery_error: None,
             #[cfg(test)]
@@ -5437,15 +5440,22 @@ impl Swapchain {
     /// Presentation fences cover the presentation engine's access to the
     /// image and wait semaphore. On an older device, only making the queue
     /// idle supplies that guarantee.
-    /// Copy the overlay picture, if one is asked for, onto `target`, which
-    /// holds the finished frame in `TRANSFER_DST_OPTIMAL`.
-    fn record_overlay(&mut self, command_buffer: vk::CommandBuffer, target: vk::Image) {
-        let Some(shown) = overlay::current() else {
+    /// Copy overlay picture `overlay`, if one is asked for, onto `target`,
+    /// which holds frame slot `slot`'s finished frame in
+    /// `TRANSFER_DST_OPTIMAL`. The slot's fence has been waited for.
+    fn record_overlay(
+        &mut self,
+        slot: usize,
+        overlay: usize,
+        command_buffer: vk::CommandBuffer,
+        target: vk::Image,
+    ) {
+        let Some(shown) = overlay::current(overlay) else {
             return;
         };
         let badge = &shown.badge;
         let Some((x, y)) = overlay::origin(
-            overlay::position(),
+            overlay::position(overlay),
             self.extent,
             badge.width,
             badge.height,
@@ -5453,14 +5463,13 @@ impl Swapchain {
         ) else {
             return;
         };
-        let stale = self.overlay.as_ref().is_none_or(|uploaded| {
+        let held = &mut self.frames[slot].overlays[overlay];
+        let stale = held.as_ref().is_none_or(|uploaded| {
             uploaded.generation != badge.generation || uploaded.format != self.format
         });
         if stale {
-            if let Some(old) = self.overlay.take() {
-                // Frames in flight may still read the old picture. It changes
-                // once per server joined, so waiting here costs nothing.
-                self.gpu.wait_queue_idle();
+            if let Some(old) = held.take() {
+                // Only this slot's earlier frame read it, and it has finished.
                 self.gpu.destroy_buffer(old.buffer);
             }
             let Some(texels) = overlay::texels(badge, self.format) else {
@@ -5478,7 +5487,7 @@ impl Swapchain {
             unsafe {
                 std::ptr::copy_nonoverlapping(texels.as_ptr(), buffer.contents, texels.len())
             };
-            self.overlay = Some(UploadedOverlay {
+            *held = Some(UploadedOverlay {
                 generation: badge.generation,
                 format: self.format,
                 width: badge.width,
@@ -5486,7 +5495,7 @@ impl Swapchain {
                 buffer,
             });
         }
-        let Some(uploaded) = &self.overlay else {
+        let Some(uploaded) = &self.frames[slot].overlays[overlay] else {
             return;
         };
         // While it slides, the rows outside the window are left out.
@@ -5979,7 +5988,9 @@ impl Swapchain {
                     }
                 }
             }
-            self.record_overlay(command_buffer, target);
+            for overlay in 0..overlay::SLOTS.len() {
+                self.record_overlay(slot, overlay, command_buffer, target);
+            }
             transition_to_present(device, command_buffer, target);
             device
                 .end_command_buffer(command_buffer)
@@ -6029,6 +6040,9 @@ impl Swapchain {
         });
         if present_fence.is_some() && present_fence_will_signal(&result, *GAMESCOPE_WSI) {
             self.presented[index as usize].pending = true;
+        }
+        if result.is_ok() {
+            frame_stats::presented();
         }
         match result {
             Ok(suboptimal) => {
@@ -6195,9 +6209,11 @@ fn acquire_image(
 impl Drop for Swapchain {
     fn drop(&mut self) {
         self.idle();
-        if let Some(overlay) = self.overlay.take() {
-            // Nothing reads it after the wait above.
-            self.gpu.destroy_buffer(overlay.buffer);
+        for frame in &mut self.frames {
+            for overlay in frame.overlays.iter_mut().filter_map(Option::take) {
+                // Nothing reads it after the wait above.
+                self.gpu.destroy_buffer(overlay.buffer);
+            }
         }
         // If both queue submissions failed, the WSI acquire may still be
         // scheduling its semaphore signal. The separate acquire fence proves

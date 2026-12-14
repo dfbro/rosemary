@@ -8,6 +8,9 @@
 //! picture. It slides in from its edge of the window and back out again.
 //! `ROSEMARY_OVERLAY_POSITION` is `top` (the default), `bottom`, `top-left`,
 //! `top-right`, `bottom-left` or `bottom-right`.
+//!
+//! `ROSEMARY_HUD_IMAGE` and `ROSEMARY_HUD_POSITION` are a second picture of the
+//! same kind, so a launcher can keep a panel up while it shows a notice.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -16,6 +19,13 @@ use ash::vk;
 
 pub(super) const IMAGE_ENV: &str = "ROSEMARY_OVERLAY_IMAGE";
 pub(super) const POSITION_ENV: &str = "ROSEMARY_OVERLAY_POSITION";
+pub(super) const HUD_IMAGE_ENV: &str = "ROSEMARY_HUD_IMAGE";
+pub(super) const HUD_POSITION_ENV: &str = "ROSEMARY_HUD_POSITION";
+
+/// The pictures a launcher can ask for, each by its file and position
+/// variables. Drawn in this order, so a later one lies over an earlier one.
+pub(super) const SLOTS: [(&str, &str); 2] =
+    [(IMAGE_ENV, POSITION_ENV), (HUD_IMAGE_ENV, HUD_POSITION_ENV)];
 
 /// How often the file is looked at for a change.
 const RECHECK: Duration = Duration::from_millis(500);
@@ -74,36 +84,39 @@ struct State {
     leaving: Option<(Arc<Badge>, Instant)>,
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
+static STATE: Mutex<[Option<State>; SLOTS.len()]> = Mutex::new([const { None }; SLOTS.len()]);
 
-fn path() -> Option<&'static std::path::Path> {
-    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| {
-        std::env::var_os(IMAGE_ENV)
-            .filter(|value| !value.is_empty())
-            .map(std::path::PathBuf::from)
-    })
-    .as_deref()
+fn path(slot: usize) -> Option<&'static std::path::Path> {
+    static PATHS: std::sync::OnceLock<[Option<std::path::PathBuf>; SLOTS.len()]> =
+        std::sync::OnceLock::new();
+    PATHS.get_or_init(|| {
+        SLOTS.map(|(variable, _)| {
+            std::env::var_os(variable)
+                .filter(|value| !value.is_empty())
+                .map(std::path::PathBuf::from)
+        })
+    })[slot]
+        .as_deref()
 }
 
-pub(super) fn position() -> Position {
-    static POSITION: std::sync::OnceLock<Position> = std::sync::OnceLock::new();
-    *POSITION.get_or_init(
-        || match std::env::var(POSITION_ENV).as_deref().map(str::trim) {
-            Ok("bottom") => Position::Bottom,
-            Ok("top-left") => Position::TopLeft,
-            Ok("top-right") => Position::TopRight,
-            Ok("bottom-left") => Position::BottomLeft,
-            Ok("bottom-right") => Position::BottomRight,
-            Ok("top") | Err(_) => Position::Top,
-            Ok(other) => {
-                crate::gpu::trace_once(format!(
-                    "{POSITION_ENV}={other} is not a position; using top"
-                ));
-                Position::Top
-            }
-        },
-    )
+pub(super) fn position(slot: usize) -> Position {
+    static POSITIONS: std::sync::OnceLock<[Position; SLOTS.len()]> = std::sync::OnceLock::new();
+    POSITIONS.get_or_init(|| SLOTS.map(|(_, variable)| parse_position(variable)))[slot]
+}
+
+fn parse_position(variable: &str) -> Position {
+    match std::env::var(variable).as_deref().map(str::trim) {
+        Ok("bottom") => Position::Bottom,
+        Ok("top-left") => Position::TopLeft,
+        Ok("top-right") => Position::TopRight,
+        Ok("bottom-left") => Position::BottomLeft,
+        Ok("bottom-right") => Position::BottomRight,
+        Ok("top") | Err(_) => Position::Top,
+        Ok(other) => {
+            crate::gpu::trace_once(format!("{variable}={other} is not a position; using top"));
+            Position::Top
+        }
+    }
 }
 
 /// Eased progress of a slide that began `since`, from 0 to 1.
@@ -112,11 +125,11 @@ fn eased(since: Instant) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-/// The picture to show now, if any.
-pub(super) fn current() -> Option<Shown> {
-    let path = path()?;
+/// The picture of `slot` to show now, if any.
+pub(super) fn current(slot: usize) -> Option<Shown> {
+    let path = path(slot)?;
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = guard.get_or_insert_with(|| State {
+    let state = guard[slot].get_or_insert_with(|| State {
         checked: None,
         stamp: None,
         generation: 0,
@@ -171,7 +184,7 @@ fn read(
     let bytes = std::fs::read(path).ok()?;
     let Some((width, height, rgba)) = parse_pam(&bytes) else {
         crate::gpu::trace_once(format!(
-            "{IMAGE_ENV}: {} is not an RGB_ALPHA PAM with maxval 255",
+            "{} is not an RGB_ALPHA PAM with maxval 255",
             path.display()
         ));
         return None;
@@ -221,7 +234,7 @@ pub(super) fn texels(badge: &Badge, format: vk::Format) -> Option<Vec<u8>> {
         vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => false,
         other => {
             crate::gpu::trace_once(format!(
-                "{IMAGE_ENV}: not shown on a swapchain of format {other:?}"
+                "overlay pictures are not shown on a swapchain of format {other:?}"
             ));
             return None;
         }
