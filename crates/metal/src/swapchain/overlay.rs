@@ -11,6 +11,7 @@
 //!
 //! `ROSEMARY_HUD_IMAGE` and `ROSEMARY_HUD_POSITION` are a second picture of the
 //! same kind, so a launcher can keep a panel up while it shows a notice.
+//! `Shift` + `F12` hides or shows it, so a player can put the panel away.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -26,6 +27,12 @@ pub(super) const HUD_POSITION_ENV: &str = "ROSEMARY_HUD_POSITION";
 /// variables. Drawn in this order, so a later one lies over an earlier one.
 pub(super) const SLOTS: [(&str, &str); 2] =
     [(IMAGE_ENV, POSITION_ENV), (HUD_IMAGE_ENV, HUD_POSITION_ENV)];
+
+/// The slot the hide key acts on.
+const HUD_SLOT: usize = 1;
+/// `SDL_SCANCODE_F12` and `SDL_KMOD_SHIFT`.
+const HIDE_SCANCODE: u32 = 69;
+const HIDE_MODIFIERS: u16 = 0x0003;
 
 /// How often the file is looked at for a change.
 const RECHECK: Duration = Duration::from_millis(500);
@@ -82,6 +89,20 @@ struct State {
     since: Instant,
     /// The picture that was replaced by nothing, sliding out.
     leaving: Option<(Arc<Badge>, Instant)>,
+    hidden: bool,
+    /// Whether the hide key was down when last looked at.
+    key_held: bool,
+}
+
+/// Whether the key went down since it was last looked at.
+fn pressed(down: bool, held: &mut bool) -> bool {
+    let pressed = down && !*held;
+    *held = down;
+    pressed
+}
+
+fn hide_key_down() -> bool {
+    sdl3::video::key_down(HIDE_SCANCODE) && sdl3::video::keyboard_modifiers() & HIDE_MODIFIERS != 0
 }
 
 static STATE: Mutex<[Option<State>; SLOTS.len()]> = Mutex::new([const { None }; SLOTS.len()]);
@@ -136,7 +157,20 @@ pub(super) fn current(slot: usize) -> Option<Shown> {
         badge: None,
         since: Instant::now(),
         leaving: None,
+        hidden: false,
+        key_held: false,
     });
+    if slot == HUD_SLOT && pressed(hide_key_down(), &mut state.key_held) {
+        state.hidden = !state.hidden;
+        match (state.hidden, &state.badge) {
+            (true, Some(badge)) => state.leaving = Some((badge.clone(), Instant::now())),
+            (false, _) => {
+                state.since = Instant::now();
+                state.leaving = None;
+            }
+            (true, None) => {}
+        }
+    }
     if state.checked.is_none_or(|at| at.elapsed() >= RECHECK) {
         state.checked = Some(Instant::now());
         let stamp = std::fs::metadata(path)
@@ -147,6 +181,7 @@ pub(super) fn current(slot: usize) -> Option<Shown> {
             state.generation += 1;
             let badge = read(path, stamp, state.generation);
             match (&state.badge, &badge) {
+                _ if state.hidden => {}
                 (Some(old), None) => state.leaving = Some((old.clone(), Instant::now())),
                 // A picture appearing slides in; one replacing another swaps.
                 (None, Some(_)) => {
@@ -158,7 +193,7 @@ pub(super) fn current(slot: usize) -> Option<Shown> {
             state.badge = badge;
         }
     }
-    if let Some(badge) = &state.badge {
+    if let Some(badge) = state.badge.as_ref().filter(|_| !state.hidden) {
         return Some(Shown {
             badge: badge.clone(),
             shown: eased(state.since),
@@ -313,6 +348,16 @@ mod tests {
         .into_bytes();
         file.extend_from_slice(rgba);
         file
+    }
+
+    #[test]
+    fn the_hide_key_counts_once_per_press() {
+        let mut held = false;
+        let presses: Vec<bool> = [false, true, true, false, true]
+            .into_iter()
+            .map(|down| pressed(down, &mut held))
+            .collect();
+        assert_eq!(presses, [false, true, false, false, true]);
     }
 
     #[test]
