@@ -80,7 +80,8 @@ fn send_set_bool(receiver: Id, sel: &str, value: bool) {
 fn send_rect(receiver: Id, sel: &str) -> NSRect {
     // SAFETY: `NSRect (id, SEL)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSRect = std::mem::transmute(objc::msg::entry());
+        let f: unsafe extern "C" fn(Id, Sel) -> NSRect =
+            std::mem::transmute(objc::msg::entry_stret());
         f(receiver, objc::sel::get(sel))
     }
 }
