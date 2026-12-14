@@ -347,7 +347,6 @@ struct Api {
     SDL_GetFullscreenDisplayModes:
         Option<unsafe extern "C" fn(u32, *mut c_int) -> *mut *mut DisplayMode>,
 
-    SDL_PollEvent: Option<unsafe extern "C" fn(*mut Event) -> bool>,
     SDL_GetTicksNS: Option<unsafe extern "C" fn() -> u64>,
     SDL_WaitEventTimeout: Option<unsafe extern "C" fn(*mut Event, i32) -> bool>,
     SDL_PushEvent: Option<unsafe extern "C" fn(*mut Event) -> bool>,
@@ -595,7 +594,6 @@ fn api() -> Option<&'static Api> {
             SDL_GetDisplayForWindow,
             SDL_GetDisplayName,
             SDL_GetFullscreenDisplayModes,
-            SDL_PollEvent,
             SDL_GetTicksNS,
             SDL_WaitEventTimeout,
             SDL_PushEvent,
@@ -2249,35 +2247,74 @@ pub mod video {
         });
     }
 
-    /// The next event, or `None` when the queue is empty.
+    /// How old what SDL has read of the window system may get before reading
+    /// more waits for another thread's present. The driver can spend nearly
+    /// all of a second presenting, and input must not wait for a gap.
+    const READ_WAITS_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
+
+    thread_local! {
+        static LAST_READ: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+        /// Whether the queue was filled since [`poll`] last found it empty.
+        static FILLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Have SDL queue what the window system sent, answering whether it did.
+    ///
+    /// Dispatching configure and frame events can commit a window, so this
+    /// takes the compositor's lock. It is not waited for at once: a present
+    /// holds it for as long as the driver blocks, which would be the main
+    /// thread's, and so the game's, time.
+    fn fill_queue(pump: unsafe extern "C" fn()) -> bool {
+        let overdue = LAST_READ
+            .get()
+            .is_none_or(|at| at.elapsed() >= READ_WAITS_AFTER);
+        let commits = match crate::compositor::try_guard() {
+            Some(commits) => commits,
+            None if overdue => {
+                trace_present_wait(true);
+                crate::compositor::guard()
+            }
+            None => {
+                trace_present_wait(true);
+                return false;
+            }
+        };
+        trace_present_wait(false);
+        // SAFETY: takes nothing; this is the thread that owns SDL's video.
+        unsafe { pump() };
+        drop(commits);
+        LAST_READ.set(Some(std::time::Instant::now()));
+        true
+    }
+
+    /// The next event, or `None` once those read from the window system have
+    /// all been taken.
+    ///
+    /// The queue is SDL's own and needs no lock of ours, so a present on
+    /// another thread cannot leave events in it.
     pub fn poll() -> Option<Event> {
-        let poll = api()?.SDL_PollEvent?;
+        /// `SDL_GETEVENT`: take the event off the queue.
+        const GET_EVENT: i32 = 2;
+        let api = api()?;
+        let (peep, pump) = (api.SDL_PeepEvents?, api.SDL_PumpEvents?);
         loop {
             if let Some(event) = crate::desktop::take_event() {
                 return Some(event);
             }
             let mut raw = super::Event::default();
-            // Polling pumps, and dispatching configure and frame events can
-            // commit a window. Never waited for: while another thread presents,
-            // this turn reports no events and SDL keeps them for the next one,
-            // rather than the main thread (the game's frame) waiting out a
-            // present the driver may block in for a whole refresh.
-            let Some(commits) = crate::compositor::try_guard() else {
-                trace_present_wait(true);
-                return None;
-            };
-            trace_present_wait(false);
-            // SAFETY: a writable event of SDL's own size.
-            let polled = unsafe { poll(&mut raw) };
-            drop(commits);
-            if !polled {
+            // SAFETY: room for one event of SDL's own size, over every type.
+            if unsafe { peep(&mut raw, 1, GET_EVENT, 0, u32::MAX) } == 1 {
+                // An event about the desktop's host window is read back above
+                // as the events it made for the windows on it.
+                if let Some(event) = crate::desktop::route(translate(&raw)) {
+                    return Some(event);
+                }
+                continue;
+            }
+            if FILLED.replace(false) || !fill_queue(pump) {
                 return None;
             }
-            // An event about the desktop's host window is read back above as
-            // the events it made for the windows on it.
-            if let Some(event) = crate::desktop::route(translate(&raw)) {
-                return Some(event);
-            }
+            FILLED.set(true);
         }
     }
 
@@ -2592,6 +2629,38 @@ pub mod video {
             incremental_pinch_scale(&mut previous, PinchPhase::Changed, 1.25),
             1.25
         );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_long_present_holds_back_reading_input_only_until_it_is_due() {
+        // The compositor's lock is the whole process's.
+        if !crate::isolated::run_here() {
+            return;
+        }
+        extern "C" fn pump() {}
+        LAST_READ.set(Some(std::time::Instant::now() + READ_WAITS_AFTER * 1000));
+        let (presenting, presented) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _commits = crate::compositor::guard();
+                presenting.wait();
+                presented.wait();
+            });
+            presenting.wait();
+            assert!(!fill_queue(pump), "just read, so the present goes first");
+            presented.wait();
+        });
+        LAST_READ.set(None);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _commits = crate::compositor::guard();
+                presenting.wait();
+                std::thread::sleep(READ_WAITS_AFTER);
+            });
+            presenting.wait();
+            assert!(fill_queue(pump), "overdue, so it waits the present out");
+        });
     }
 
     #[cfg(test)]

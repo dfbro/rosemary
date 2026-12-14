@@ -71,6 +71,10 @@ mod tests {
 
     #[test]
     fn try_guard_never_waits_on_another_thread() {
+        // The lock is the whole process's, and other tests take it.
+        if !crate::isolated::run_here() {
+            return;
+        }
         let held = guard();
         let other = std::thread::spawn(|| try_guard().is_none()).join().unwrap();
         assert!(other, "another thread got the lock this one holds");
