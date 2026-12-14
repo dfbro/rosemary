@@ -63,7 +63,6 @@ pub fn disarm() {
 }
 
 /// Whether guest calls use the host instruction set.
-#[cfg(target_arch = "aarch64")]
 pub(crate) fn running_natively() -> bool {
     !ARMED.load(Ordering::Relaxed)
 }
