@@ -1904,6 +1904,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypervisor"
+version = "0.5.0"
+dependencies = [
+ "libc",
+ "machish",
+ "starnix",
+ "static_init",
+]
+
+[[package]]
 name = "iced-x86"
 version = "1.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2323,7 +2333,7 @@ dependencies = [
 [[package]]
 name = "microlift"
 version = "0.1.0"
-source = "git+https://github.com/nunreasonable/microlift?rev=78921aa4f3a621bf6c66ba1b408fdf74231be9cc#78921aa4f3a621bf6c66ba1b408fdf74231be9cc"
+source = "git+https://github.com/nunreasonable/microlift?rev=47d668338f8521b8bd40608e3cbb637f24f07822#47d668338f8521b8bd40608e3cbb637f24f07822"
 dependencies = [
  "capstone",
  "cranelift",
@@ -3352,6 +3362,7 @@ version = "0.5.0"
 dependencies = [
  "libc",
  "rustix 1.1.5",
+ "static_init",
 ]
 
 [[package]]

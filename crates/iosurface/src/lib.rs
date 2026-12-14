@@ -14,6 +14,7 @@
 
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
+use std::any::Any;
 use std::ffi::c_void;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -22,6 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use corefoundation::base::{CFTypeID, CFTypeRef};
 use darwin::mach::local::{VM_PROT_READ, VM_PROT_WRITE};
 use darwin::mach::space::{MACH_PORT_NULL, Name};
+use darwin::wait_word::{self as wait, Scope, WakeCount};
 use objc::class::Class;
 use objc::object::Id;
 
@@ -37,6 +39,9 @@ pub const LOCK_READ_ONLY: u32 = 1;
 
 /// `kCVPixelFormatType_32BGRA`: premultiplied B, G, R, A in memory order.
 pub const PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+
+/// `kCVPixelFormatType_32RGBA`: premultiplied R, G, B, A in memory order.
+pub const PIXEL_FORMAT_RGBA: u32 = u32::from_be_bytes(*b"RGBA");
 
 /// Row and allocation alignment. Any alignment is correct as long as
 /// `IOSurfaceAlignProperty`, `IOSurfaceGetPropertyAlignment` and
@@ -145,9 +150,26 @@ struct Shared {
     /// Completed write publications, independent of the public 32-bit seed,
     /// which can wrap.
     generation: AtomicU64,
+    /// Devices reading the pixels now, which a writer's lock waits out.
+    gpu_readers: AtomicU32,
 }
 
 impl Shared {
+    /// Sleep until no device reads the pixels. The caller counted itself as a
+    /// writer first, so a read starting now backs out; the reader that drops
+    /// the count to zero wakes this from whichever process it is in.
+    fn wait_for_gpu_readers(&self) {
+        let _host = darwin::syscall::ScopedHostSyscallContext::new();
+        loop {
+            let readers = self.gpu_readers.load(Ordering::SeqCst);
+            if readers == 0 {
+                return;
+            }
+            // SAFETY: the header lives in a mapping as long as `self`.
+            let _ = unsafe { wait::wait_u32(&self.gpu_readers, readers, None, Scope::Shared) };
+        }
+    }
+
     /// Whether this is a surface's header whose layout fits in `size` bytes
     /// of object: another process wrote it, so it is checked like input.
     fn describes(&self, size: u64) -> bool {
@@ -190,6 +212,8 @@ struct State {
     mapped: usize,
     object: OwnedFd,
     cpu_access: Mutex<CpuAccess>,
+    /// What a device shows the pixels with, made the first time it is asked.
+    gpu_picture: OnceLock<Option<Arc<dyn Any + Send + Sync>>>,
     /// `IOSurfaceSetValue`'s pairs, both retained.
     ///
     /// FIXME (ACCURACY): kept by each process, where a Mac keeps them with the
@@ -225,8 +249,26 @@ impl State {
                 identity: Arc::new(()),
                 cached: None,
             }),
+            gpu_picture: OnceLock::new(),
             values: Mutex::new(Vec::new()),
         }
+    }
+
+    fn gpu_memory(&self) -> Option<GpuMemory> {
+        packed_layout(self).ok()?;
+        let dma_buf = starnix::memory::dma_buf(&self.object, self.mapped as u64).ok()?;
+        let header_len = self.shared().header as usize;
+        let header = map(&self.object, header_len)?;
+        Some(GpuMemory {
+            dma_buf,
+            offset: self.shared().header + self.offset as u64,
+            bytes_per_row: self.bytes_per_row as u64,
+            width: u32::try_from(self.width).ok()?,
+            height: u32::try_from(self.height).ok()?,
+            pixel_format: self.pixel_format,
+            header: header.cast(),
+            header_len,
+        })
     }
 
     fn shared(&self) -> &Shared {
@@ -369,12 +411,6 @@ fn has(properties: CFTypeRef, name: &str) -> bool {
     !unsafe { corefoundation::api::CFDictionaryGetValue(properties, key(name)) }.is_null()
 }
 
-fn align_up(value: usize, alignment: usize) -> Option<usize> {
-    value
-        .checked_add(alignment - 1)
-        .map(|v| v / alignment * alignment)
-}
-
 fn alignment_of(name: &str) -> usize {
     match name {
         BYTES_PER_ROW => ROW_ALIGNMENT,
@@ -430,7 +466,10 @@ pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
     let requested_row = number(properties, BYTES_PER_ROW)
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(0);
-    let Some(bytes_per_row) = align_up(requested_row.max(minimum_row), ROW_ALIGNMENT) else {
+    let Some(bytes_per_row) = requested_row
+        .max(minimum_row)
+        .checked_next_multiple_of(ROW_ALIGNMENT)
+    else {
         return std::ptr::null();
     };
     let offset = number(properties, OFFSET)
@@ -446,11 +485,16 @@ pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
     let requested_size = number(properties, ALLOC_SIZE)
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(0);
-    let Some(alloc_size) = align_up(requested_size.max(needed), PAGE) else {
+    let Some(alloc_size) = requested_size.max(needed).checked_next_multiple_of(PAGE) else {
         return std::ptr::null();
     };
     let header = starnix::system::page_size() as usize;
-    let Some(total) = header.checked_add(alloc_size) else {
+    // The guest's allocation keeps macOS's page size; a device takes the
+    // memory in whole host pages, of which the header is one.
+    let Some(total) = header
+        .checked_add(alloc_size)
+        .and_then(|total| total.checked_next_multiple_of(header))
+    else {
         return std::ptr::null();
     };
     let Ok(object) = starnix::memory::object(total as u64) else {
@@ -487,6 +531,7 @@ pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
             writers: AtomicU32::new(0),
             write_epoch: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            gpu_readers: AtomicU32::new(0),
         })
     };
     let surface = surface(State::new(object, mapping, total));
@@ -591,11 +636,18 @@ pub unsafe extern "C" fn IOSurfaceLock(surface: CFTypeRef, options: u32, seed: *
         return BAD_ARGUMENT;
     };
     access.locks = locks;
-    if options & LOCK_READ_ONLY == 0 {
+    let writing = options & LOCK_READ_ONLY == 0;
+    if writing {
         access.writers += 1;
         // Counted before the epoch moves: see `open_gate`.
         shared.writers.fetch_add(1, Ordering::SeqCst);
         shared.write_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+    drop(access);
+    // As a Mac's lock waits for the GPU: what a device is reading must not
+    // change under it. Counted as a writer first, so no new read starts.
+    if writing {
+        shared.wait_for_gpu_readers();
     }
     if !seed.is_null() {
         // SAFETY: the caller's out-pointer.
@@ -849,7 +901,7 @@ pub unsafe extern "C" fn IOSurfaceRemoveAllValues(surface: CFTypeRef) {
 /// what `IOSurfaceCreate` will make of it.
 pub unsafe extern "C" fn IOSurfaceAlignProperty(property: CFTypeRef, value: usize) -> usize {
     let alignment = key_name(property).map_or(1, alignment_of);
-    align_up(value, alignment).unwrap_or(value)
+    value.checked_next_multiple_of(alignment).unwrap_or(value)
 }
 
 pub unsafe extern "C" fn IOSurfaceGetPropertyAlignment(property: CFTypeRef) -> usize {
@@ -916,6 +968,11 @@ impl Snapshot {
         self.published
     }
 
+    /// Whether both hold the very same copy of the pixels, published or not.
+    pub fn same_bytes(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.bytes, &other.bytes)
+    }
+
     pub fn same_pixels(&self, other: &Self) -> bool {
         self.published
             && other.published
@@ -923,42 +980,6 @@ impl Snapshot {
             && self.height == other.height
             && self.pixel_format == other.pixel_format
             && Arc::ptr_eq(&self.bytes, &other.bytes)
-    }
-
-    /// The smallest rectangle holding every pixel that differs from `other`,
-    /// as `(x, y, width, height)` with the top row first and nothing in it
-    /// when none differs. `None` when the two are not the same shape.
-    pub fn changed_rect(&self, other: &Self) -> Option<(usize, usize, usize, usize)> {
-        if (self.width, self.height, self.pixel_format)
-            != (other.width, other.height, other.pixel_format)
-        {
-            return None;
-        }
-        let (mut left, mut top, mut right, mut bottom) = (self.width, self.height, 0, 0);
-        // One buffer shared by both needs no comparing.
-        let rows = if Arc::ptr_eq(&self.bytes, &other.bytes) {
-            0
-        } else {
-            self.height
-        };
-        for y in 0..rows {
-            let row = y * self.width * 4..(y + 1) * self.width * 4;
-            if self.bytes[row.clone()] == other.bytes[row.clone()] {
-                continue;
-            }
-            let pixels = self.bytes[row.clone()].as_chunks::<4>().0;
-            let mut differs = pixels.iter().zip(other.bytes[row].as_chunks::<4>().0);
-            let Some(first) = differs.clone().position(|(new, old)| new != old) else {
-                continue;
-            };
-            let last = differs.rposition(|(new, old)| new != old).unwrap_or(first);
-            (left, right) = (left.min(first), right.max(last + 1));
-            (top, bottom) = (top.min(y), y + 1);
-        }
-        Some(match bottom {
-            0 => (0, 0, 0, 0),
-            _ => (left, top, right - left, bottom - top),
-        })
     }
 }
 
@@ -974,6 +995,14 @@ pub struct Publication {
     identity: Arc<()>,
     generation: u64,
 }
+
+impl PartialEq for Publication {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation && Arc::ptr_eq(&self.identity, &other.identity)
+    }
+}
+
+impl Eq for Publication {}
 
 /// The surface's last image, held weakly so a pooled surface no layer shows
 /// does not pin a full frame for the rest of its life.
@@ -999,6 +1028,9 @@ impl CachedSnapshot {
     }
 }
 
+/// `(x, y, width, height)` with the top row first, empty when nothing changed.
+pub type ChangedRect = (usize, usize, usize, usize);
+
 const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 
 /// The visible row length and image size of a packed 32-bit surface, the
@@ -1007,7 +1039,7 @@ fn packed_layout(s: &State) -> Result<(usize, usize), SnapshotError> {
     if s.bytes_per_element != 4
         || s.element_width != 1
         || s.element_height != 1
-        || !matches!(s.pixel_format, PIXEL_FORMAT_BGRA | 0x52474241)
+        || !matches!(s.pixel_format, PIXEL_FORMAT_BGRA | PIXEL_FORMAT_RGBA)
     {
         return Err(SnapshotError::Unsupported);
     }
@@ -1111,20 +1143,52 @@ impl Gate {
         }
     }
 
-    fn matches(&self, s: &State, p: &Snapshot) -> bool {
-        (0..s.height)
-            .all(|y| self.row(s, y) == &p.bytes[y * self.row_bytes..(y + 1) * self.row_bytes])
+    /// Copy the live rows and find the smallest rectangle in which they
+    /// differ from `base`. An unchanged image keeps `base`'s copy.
+    fn copy_changes(&self, s: &State, base: &Snapshot) -> (Arc<[u8]>, ChangedRect) {
+        let rows = |y: usize| y * self.row_bytes..(y + 1) * self.row_bytes;
+        let Some(first_row) = (0..s.height).find(|&y| self.row(s, y) != &base.bytes[rows(y)])
+        else {
+            return (base.bytes.clone(), (0, 0, 0, 0));
+        };
+        let mut bytes = Arc::<[u8]>::new_uninit_slice(self.length);
+        let copy = Arc::get_mut(&mut bytes).expect("a new allocation is not shared");
+        // The rows above were equal to the live ones.
+        let above = first_row * self.row_bytes;
+        copy[..above].write_copy_of_slice(&base.bytes[..above]);
+        let (mut left, mut top, mut right, mut bottom) = (s.width, s.height, 0, 0);
+        for y in first_row..s.height {
+            let old = &base.bytes[rows(y)];
+            // Compare the copy, which a lockless writer cannot change under us.
+            let new = copy[rows(y)].write_copy_of_slice(self.row(s, y));
+            if new == old {
+                continue;
+            }
+            let mut pixels = new.as_chunks::<4>().0.iter().zip(old.as_chunks::<4>().0);
+            let first = pixels
+                .clone()
+                .position(|(new, old)| new != old)
+                .unwrap_or(0);
+            let last = pixels.rposition(|(new, old)| new != old).unwrap_or(first);
+            (left, right) = (left.min(first), right.max(last + 1));
+            (top, bottom) = (top.min(y), y + 1);
+        }
+        if bottom == 0 {
+            return (base.bytes.clone(), (0, 0, 0, 0));
+        }
+        // SAFETY: every row was written above.
+        let bytes = unsafe { bytes.assume_init() };
+        (bytes, (left, top, right - left, bottom - top))
     }
 
-    fn copy(&self, s: &State) -> Result<Arc<[u8]>, SnapshotError> {
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(self.length)
-            .map_err(|_| SnapshotError::Unsupported)?;
-        for y in 0..s.height {
-            bytes.extend_from_slice(self.row(s, y));
+    fn copy(&self, s: &State) -> Arc<[u8]> {
+        let mut bytes = Arc::<[u8]>::new_uninit_slice(self.length);
+        let copy = Arc::get_mut(&mut bytes).expect("a new allocation is not shared");
+        for (y, row) in copy.chunks_exact_mut(self.row_bytes).enumerate() {
+            row.write_copy_of_slice(self.row(s, y));
         }
-        Ok(bytes.into())
+        // SAFETY: every row was written above.
+        unsafe { bytes.assume_init() }
     }
 
     fn snapshot(&self, s: &State, bytes: Arc<[u8]>) -> Snapshot {
@@ -1169,20 +1233,21 @@ pub unsafe fn snapshot(
     previous: Option<&Snapshot>,
 ) -> Result<Snapshot, SnapshotError> {
     // SAFETY: the caller retains the surface and must respect the CPU lock contract.
-    unsafe { snapshot_impl(object, previous, false) }
+    unsafe { snapshot_impl(object, previous, false) }.map(|(snapshot, _)| snapshot)
 }
 
 /// Recompare live bytes for an explicit layer contents assignment, even when
 /// the publication generation is unchanged. This also handles guests which
 /// edit their surface through IOSurfaceGetBaseAddress without CPU locks.
-/// Such unsynchronized writers are not safe to read concurrently.
+/// Such unsynchronized writers are not safe to read concurrently. Also gives
+/// the rectangle that changed since `previous`, unless it has another shape.
 ///
 /// # Safety
 /// The caller retains `object`. Concurrent writes must be synchronized.
 pub unsafe fn snapshot_revalidated(
     object: CFTypeRef,
     previous: Option<&Snapshot>,
-) -> Result<Snapshot, SnapshotError> {
+) -> Result<(Snapshot, Option<ChangedRect>), SnapshotError> {
     // SAFETY: as documented for snapshot_revalidated.
     unsafe { snapshot_impl(object, previous, true) }
 }
@@ -1191,7 +1256,7 @@ unsafe fn snapshot_impl(
     object: CFTypeRef,
     previous: Option<&Snapshot>,
     revalidate: bool,
-) -> Result<Snapshot, SnapshotError> {
+) -> Result<(Snapshot, Option<ChangedRect>), SnapshotError> {
     let s = state(object).ok_or(SnapshotError::Unsupported)?;
     let gate = open_gate(s)?;
     let compatible = previous.filter(|p| gate.fits(s, p));
@@ -1201,12 +1266,17 @@ unsafe fn snapshot_impl(
     };
     let reusable = [shared, compatible].into_iter().flatten().find(current);
     if !revalidate && let Some(p) = reusable {
-        return Ok(p.clone());
+        return Ok((p.clone(), None));
     }
-    let (bytes, stale) = match compatible.or(shared).filter(|p| gate.matches(s, p)) {
-        Some(p) => (p.bytes.clone(), false),
-        None => (gate.copy(s)?, reusable.is_some()),
+    let (bytes, copied, changed) = match compatible.or(shared) {
+        Some(base) => {
+            let (bytes, changed) = gate.copy_changes(s, base);
+            let copied = !Arc::ptr_eq(&bytes, &base.bytes);
+            (bytes, copied, compatible.is_some().then_some(changed))
+        }
+        None => (gate.copy(s), true, None),
     };
+    let stale = copied && reusable.is_some();
     let mut result = gate.snapshot(s, bytes);
     let mut access = gate.close(s)?;
     if stale {
@@ -1216,7 +1286,77 @@ unsafe fn snapshot_impl(
         result.identity = access.identity.clone();
     }
     access.cached = Some(CachedSnapshot::of(&result));
-    Ok(result)
+    Ok((result, changed))
+}
+
+/// A surface's memory as a device reads it, without a copy.
+pub struct GpuMemory {
+    /// The whole memory object.
+    pub dma_buf: OwnedFd,
+    /// Where the first visible row starts in `dma_buf`.
+    pub offset: u64,
+    pub bytes_per_row: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: u32,
+    /// The header, mapped apart from the surface's own mapping, which goes
+    /// with the surface while a device may still be reading.
+    header: *const Shared,
+    header_len: usize,
+}
+
+// SAFETY: the header is a mapping this value owns, used only through atomics.
+unsafe impl Send for GpuMemory {}
+unsafe impl Sync for GpuMemory {}
+
+impl Drop for GpuMemory {
+    fn drop(&mut self) {
+        unmap(self.header.cast_mut().cast(), self.header_len);
+    }
+}
+
+impl GpuMemory {
+    /// Keep CPU writers out while a device reads the pixels, or `None` while
+    /// one holds the surface locked.
+    pub fn read(&self) -> Option<GpuRead<'_>> {
+        // SAFETY: the header mapping lives as long as `self`.
+        let shared = unsafe { &*self.header };
+        // Counted before writers are checked, as a writer counts itself
+        // before checking readers, so one of the two always sees the other.
+        shared.gpu_readers.fetch_add(1, Ordering::SeqCst);
+        let read = GpuRead(shared);
+        (shared.writers.load(Ordering::SeqCst) == 0).then_some(read)
+    }
+}
+
+/// A device reading a surface: see [`GpuMemory::read`].
+pub struct GpuRead<'a>(&'a Shared);
+
+impl Drop for GpuRead<'_> {
+    fn drop(&mut self) {
+        let readers = &self.0.gpu_readers;
+        if readers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _host = darwin::syscall::ScopedHostSyscallContext::new();
+            // SAFETY: the header lives in a mapping as long as the surface.
+            let _ = unsafe { wait::wake_u32(readers, WakeCount::All, Scope::Shared) };
+        }
+    }
+}
+
+/// What `make` turns the surface's memory into for a device to show it
+/// without a copy: made once, and kept for as long as the surface lives.
+/// `None` where the host cannot share the memory with a device, or for a
+/// surface which is not of packed 32-bit pixels.
+pub fn gpu_picture<T: Send + Sync + 'static>(
+    object: CFTypeRef,
+    make: impl FnOnce(GpuMemory) -> Option<T>,
+) -> Option<Arc<T>> {
+    let s = state(object)?;
+    let picture = s.gpu_picture.get_or_init(|| {
+        let picture = s.gpu_memory().and_then(make)?;
+        Some(Arc::new(picture) as Arc<dyn Any + Send + Sync>)
+    });
+    picture.clone()?.downcast().ok()
 }
 
 /// Metadata only: an active CPU writer or a later publication needs a redraw.

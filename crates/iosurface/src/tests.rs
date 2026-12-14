@@ -243,11 +243,13 @@ fn explicit_snapshot_revalidation_detects_lockless_changes() {
     unsafe { std::ptr::write_bytes(IOSurfaceGetBaseAddress(image) as *mut u8, 3, 8) };
     let cached = unsafe { snapshot(image, Some(&before)).unwrap() };
     assert!(cached.same_pixels(&before));
-    let updated = unsafe { snapshot_revalidated(image, Some(&before)).unwrap() };
+    let (updated, changed) = unsafe { snapshot_revalidated(image, Some(&before)).unwrap() };
+    assert_eq!(changed, Some((0, 0, 2, 1)));
     assert!(!updated.same_pixels(&before));
     assert_eq!(&updated.bytes()[..8], &[3; 8]);
     assert!(snapshot_is_current(image, &updated));
-    let same = unsafe { snapshot_revalidated(image, Some(&updated)).unwrap() };
+    let (same, changed) = unsafe { snapshot_revalidated(image, Some(&updated)).unwrap() };
+    assert_eq!(changed, Some((0, 0, 0, 0)));
     assert!(same.same_pixels(&updated));
     unsafe { corefoundation::api::CFRelease(image) };
 }
@@ -370,7 +372,7 @@ fn one_immutable_snapshot_is_shared_across_layers() {
         assert!(Arc::ptr_eq(&first.bytes, &item.bytes));
     }
     // Revalidation of a second layer must share rather than allocate a copy.
-    let explicit = unsafe { snapshot_revalidated(surface, None).unwrap() };
+    let (explicit, _) = unsafe { snapshot_revalidated(surface, None).unwrap() };
     assert!(Arc::ptr_eq(&first.bytes, &explicit.bytes));
     publish_pixels(surface, 9);
     let next = unsafe { snapshot(surface, Some(&first)).unwrap() };
@@ -558,4 +560,77 @@ fn a_memory_entry_that_is_no_surface_looks_up_nothing() {
         assert!(IOSurfaceLookupFromMachPort(MACH_PORT_NULL).is_null());
         darwin::mach::space::mach_port_deallocate(darwin::mach::space::TASK_SELF, port);
     }
+}
+
+#[test]
+fn revalidation_reports_the_rectangle_that_changed() {
+    let image = bgra(4, 3);
+    publish_pixels(image, 1);
+    let before = unsafe { snapshot(image, None).unwrap() };
+    // SAFETY: a surface this test made; pixels (1, 1) and (2, 2) change.
+    let (updated, changed) = unsafe {
+        let base = IOSurfaceGetBaseAddress(image) as *mut u8;
+        let row = IOSurfaceGetBytesPerRow(image);
+        base.add(row + 4).write(5);
+        base.add(2 * row + 8 + 3).write(6);
+        snapshot_revalidated(image, Some(&before)).unwrap()
+    };
+    assert_eq!(changed, Some((1, 1, 2, 2)));
+    let mut expected = [1; 48];
+    (expected[20], expected[43]) = (5, 6);
+    assert_eq!(updated.bytes(), &expected);
+    unsafe { corefoundation::api::CFRelease(image) };
+}
+
+fn gpu_memory(surface: CFTypeRef) -> Option<Arc<GpuMemory>> {
+    let memory = gpu_picture(surface, Some);
+    if memory.is_none() {
+        eprintln!("skipped: this host cannot share surface memory with a device");
+    }
+    memory
+}
+
+#[test]
+fn a_device_sees_the_surface_pixels_without_a_copy() {
+    let surface = bgra(3, 2);
+    let Some(memory) = gpu_memory(surface) else {
+        return;
+    };
+    assert!(Arc::ptr_eq(&memory, &gpu_memory(surface).unwrap()));
+    publish_pixels(surface, 9);
+    let len = (memory.offset + memory.bytes_per_row * 2) as usize;
+    let at = map(&memory.dma_buf, len).unwrap();
+    // SAFETY: the second row of the mapping just made.
+    let row = unsafe {
+        std::slice::from_raw_parts(at.add((memory.offset + memory.bytes_per_row) as usize), 12)
+    };
+    assert_eq!(row, &[9; 12]);
+    unmap(at, len);
+    // SAFETY: the test's own surface.
+    unsafe { corefoundation::api::CFRelease(surface) };
+}
+
+#[test]
+fn a_writer_waits_for_a_device_read_and_holds_new_ones_back() {
+    let surface = bgra(2, 2);
+    let Some(memory) = gpu_memory(surface) else {
+        return;
+    };
+    let read = memory.read().unwrap();
+    let address = surface as usize;
+    let writer = std::thread::spawn(move || {
+        // SAFETY: the test keeps the surface alive until this joins.
+        unsafe { IOSurfaceLock(address as CFTypeRef, 0, std::ptr::null_mut()) }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(!writer.is_finished());
+    drop(read);
+    assert_eq!(writer.join().unwrap(), SUCCESS);
+    assert!(memory.read().is_none());
+    // SAFETY: the lock the writer took, and the test's own surface.
+    unsafe {
+        IOSurfaceUnlock(surface, 0, std::ptr::null_mut());
+        corefoundation::api::CFRelease(surface);
+    }
+    assert!(memory.read().is_some());
 }

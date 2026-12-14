@@ -2114,6 +2114,11 @@ pub mod video {
         WindowBackingChanged {
             window: u32,
         },
+        /// The host needs the window drawn: what it showed before, if
+        /// anything, may be gone, as a window shown again keeps none of it.
+        WindowExposed {
+            window: u32,
+        },
         WindowClosed {
             window: u32,
         },
@@ -2347,6 +2352,20 @@ pub mod video {
         unsafe { wait(std::ptr::null_mut(), milliseconds) };
     }
 
+    /// Queue a window event, as the host would send it.
+    #[cfg(feature = "test-support")]
+    pub fn push_window_event_for_test(kind: u32, window: Window) -> bool {
+        let Some(push) = api().and_then(|api| api.SDL_PushEvent) else {
+            return false;
+        };
+        let mut raw = super::Event::default();
+        raw.bytes[..size_of::<u32>()].copy_from_slice(&kind.to_ne_bytes());
+        raw.bytes[std::mem::offset_of!(WindowEvent, window)..][..size_of::<u32>()]
+            .copy_from_slice(&window_id(window).to_ne_bytes());
+        // SAFETY: an event of SDL's own size, which SDL copies.
+        unsafe { push(&mut raw) }
+    }
+
     /// End a [`wait_for_event`] on another thread, with an event of no
     /// meaning to it.
     pub fn wake() -> bool {
@@ -2393,6 +2412,10 @@ pub mod video {
                 | event_type::WINDOW_DISPLAY_SCALE_CHANGED => {
                     let e: WindowEvent = decode(&raw);
                     Event::WindowBackingChanged { window: e.window }
+                }
+                event_type::WINDOW_EXPOSED => {
+                    let e: WindowEvent = decode(&raw);
+                    Event::WindowExposed { window: e.window }
                 }
                 event_type::WINDOW_CLOSE_REQUESTED => {
                     let e: WindowEvent = decode(&raw);
