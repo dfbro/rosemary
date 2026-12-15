@@ -116,7 +116,6 @@ pub fn bootstrap() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         foundation::bootstrap();
-        decor::install();
         classes::install();
         accessibility::install();
         ctline::install();

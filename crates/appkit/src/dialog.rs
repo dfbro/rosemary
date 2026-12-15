@@ -157,8 +157,6 @@ impl Dialog {
             return None;
         }
         crate::decor::close_menus();
-        // Hints SDL reads as video starts, which this may be the first to do.
-        crate::decor::install();
         let started_video = !sdl3::video::video_up();
         // Before asking for the driver, which SDL cannot name until video is
         // up: the first dialog of a process would otherwise lose its corners.

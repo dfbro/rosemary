@@ -2691,6 +2691,22 @@ pub mod video {
         }
     }
 
+    /// Whether `ROSEMARY_DECORATIONS` asks the desktop to decorate windows,
+    /// which a compositor without server decorations does through libdecor.
+    /// No window manager decorates a window on the virtual desktop.
+    fn libdecor_wanted(decorations: Option<&str>, virtual_desktop: bool) -> bool {
+        !virtual_desktop && decorations.is_some_and(|v| v.trim().eq_ignore_ascii_case("server"))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_asked_for_server_decorations_keep_libdecor() {
+        assert!(!libdecor_wanted(None, false));
+        assert!(!libdecor_wanted(Some("client"), false));
+        assert!(libdecor_wanted(Some(" Server "), false));
+        assert!(!libdecor_wanted(Some("server"), true));
+    }
+
     pub fn init_video() -> bool {
         let mut up = VIDEO_UP.lock().unwrap_or_else(|e| e.into_inner());
         if !*up {
@@ -2702,6 +2718,15 @@ pub mod video {
                 // Unsure if this is a Niri or SDL bug to be honest, it literally ONLY happens on Niri.
                 // Also kmsdrm is here because it's awesome
                 set_hint(c"SDL_VIDEO_DRIVER", c"wayland,x11,kmsdrm");
+            }
+            // Video can start before AppKit reads how windows are decorated,
+            // so libdecor is turned off here, before SDL can load it.
+            if !libdecor_wanted(
+                std::env::var("ROSEMARY_DECORATIONS").ok().as_deref(),
+                crate::desktop::active(),
+            ) {
+                set_hint(HINT_WAYLAND_ALLOW_LIBDECOR, c"0");
+                set_hint(HINT_WAYLAND_PREFER_LIBDECOR, c"0");
             }
             // Two warps to the centre with the cursor hidden - a game's mouse
             // look - would put a window into relative mode behind the
@@ -6155,8 +6180,8 @@ pub mod video {
     pub const HINT_RELATIVE_CURSOR_VISIBLE: &CStr = c"SDL_MOUSE_RELATIVE_CURSOR_VISIBLE";
 
     /// `SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR`. libdecor's GTK plugin loads
-    /// GTK 3, which cannot share a process with the GTK 4 WebKit uses, so a
-    /// runtime drawing its own decorations turns it off before video starts.
+    /// GTK 3, which cannot share a process with the GTK 4 WebKit uses, so
+    /// [`init_video`] turns it off unless server decorations are asked for.
     pub const HINT_WAYLAND_ALLOW_LIBDECOR: &CStr = c"SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR";
 
     /// `SDL_HINT_WINDOW_ACTIVATE_WHEN_RAISED`.
