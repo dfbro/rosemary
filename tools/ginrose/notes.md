@@ -1,2 +1,2 @@
-- No more crash on GNOME (Ubuntu's default desktop) when Roblox opens a web page, such as sign-in: libdecor no longer loads GTK 3 next to WebKit's GTK 4.
-- The rest is the same as 26.1.3.0.
+- No more crash on GNOME (Ubuntu's default desktop) when Roblox opens a web page while GTK 3 is loaded: the web page does not open instead, and the log lists the loaded libraries.
+- The rest is the same as 26.1.3.1.
