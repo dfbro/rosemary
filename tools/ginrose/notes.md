@@ -1,4 +1,2 @@
-- Up to date with upstream Rosemary (microlift/rosemary 519b9593).
-- Text in Roblox shows again on AMD GPUs under FreeBSD, where the driver refuses host memory imports ([ginrose#14](https://github.com/nunreasonable/ginrose/issues/14)).
-- Input is read all at once each frame, and rect-returning AppKit calls take the right path (from QuadraHQ/rosemary-fork).
-- A second picture over the game for Ginrose 26.1.3.0's performance panel, hidden or shown with Shift + F12, and a frame time report for it.
+- No more crash on GNOME (Ubuntu's default desktop) when Roblox opens a web page, such as sign-in: libdecor no longer loads GTK 3 next to WebKit's GTK 4.
+- The rest is the same as 26.1.3.0.
