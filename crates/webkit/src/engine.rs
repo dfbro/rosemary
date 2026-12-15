@@ -58,6 +58,14 @@ fn start() -> Result<Engine, String> {
              WebKit's GTK 4; if the program crashes, use the default client decorations",
         );
     }
+    if gtk::gtk3_loaded() {
+        // GTK 4 would crash the process as it registers its types.
+        eprintln!(
+            "rosemary: webkit: GTK 3 is loaded already, so no web view can open; loaded now:\n  {}",
+            gtk::loaded_libraries().join("\n  ")
+        );
+        return Err("GTK 3 is loaded in this process".to_string());
+    }
     let api = gtk::api()?;
     let mode = std::env::var("ROSEMARY_WEBKIT_GPU").unwrap_or("gtk".into());
     let composition = match mode.as_str() {

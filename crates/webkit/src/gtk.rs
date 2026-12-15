@@ -207,6 +207,55 @@ unsafe fn entry<T: Copy>(handle: Ptr, name: &str) -> Option<T> {
     Some(unsafe { *(&found as *const Ptr as *const T) })
 }
 
+/// Whether GTK 3 is in the process already. GTK 3 and the GTK 4 WebKit
+/// loads register the same types, so starting GTK 4 next to it crashes.
+pub fn gtk3_loaded() -> bool {
+    // SAFETY: a NUL-terminated soname; `RTLD_NOLOAD` only looks it up.
+    let handle = unsafe {
+        libc::dlopen(
+            c"libgdk-3.so.0".as_ptr(),
+            libc::RTLD_LAZY | libc::RTLD_NOLOAD,
+        )
+    };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: drops the reference the lookup above took, and only that one.
+    unsafe { libc::dlclose(handle) };
+    true
+}
+
+/// The paths of the shared objects loaded now, to say what brought in a
+/// library that should not be here.
+#[cfg(not(target_vendor = "apple"))]
+pub fn loaded_libraries() -> Vec<String> {
+    unsafe extern "C" fn each(
+        info: *mut libc::dl_phdr_info,
+        _: libc::size_t,
+        paths: *mut c_void,
+    ) -> libc::c_int {
+        // SAFETY: the loader's own record, and the vector passed below.
+        let (info, paths) = unsafe { (&*info, &mut *paths.cast::<Vec<String>>()) };
+        if !info.dlpi_name.is_null() {
+            // SAFETY: a NUL-terminated path the loader owns.
+            let name = unsafe { CStr::from_ptr(info.dlpi_name) };
+            if !name.is_empty() {
+                paths.push(name.to_string_lossy().into_owned());
+            }
+        }
+        0
+    }
+    let mut paths = Vec::new();
+    // SAFETY: `each` only reads the record and writes to `paths`.
+    unsafe { libc::dl_iterate_phdr(Some(each), (&raw mut paths).cast()) };
+    paths
+}
+
+#[cfg(target_vendor = "apple")]
+pub fn loaded_libraries() -> Vec<String> {
+    Vec::new()
+}
+
 /// The library's entry points, or why there are none.
 pub fn api() -> Result<&'static Api, &'static str> {
     static API: OnceLock<Result<Api, &'static str>> = OnceLock::new();
@@ -287,4 +336,38 @@ pub unsafe fn take_error(api: &Api, error: *mut GError) -> Option<(c_int, String
     // SAFETY: as above; the error is not read again.
     unsafe { (api.g_error_free)(error) };
     Some(taken)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Set in the child process the test below runs itself in, so that GTK 3
+    /// stays out of the process the other tests share.
+    const CHILD: &str = "ROSEMARY_TEST_GTK3_CHILD";
+
+    #[test]
+    fn gtk3_is_seen_once_loaded() {
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "gtk::tests::gtk3_is_seen_once_loaded"])
+                .env(CHILD, "1")
+                .status()
+                .expect("child test");
+            assert!(status.success());
+            return;
+        }
+        assert!(!gtk3_loaded());
+        // SAFETY: a NUL-terminated soname; loading it runs no GTK code.
+        let handle = unsafe { libc::dlopen(c"libgdk-3.so.0".as_ptr(), libc::RTLD_LAZY) };
+        if handle.is_null() {
+            return;
+        }
+        assert!(gtk3_loaded());
+        assert!(
+            loaded_libraries()
+                .iter()
+                .any(|path| path.contains("libgdk-3.so"))
+        );
+    }
 }
