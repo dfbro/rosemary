@@ -1,2 +1,3 @@
-- No more crash on GNOME (Ubuntu's default desktop) when Roblox opens a web page while GTK 3 is loaded: the web page does not open instead, and the log lists the loaded libraries.
-- The rest is the same as 26.1.3.1.
+- Rosemary 0.6.0: Roblox opens again. Since 18 December it asks for a timed present (`presentDrawable:afterMinimumDuration:`) that the earlier build did not have, and it closed as the first frame drew.
+- From QuadraHQ/rosemary-fork: Studio's floating panels dock again on Wayland, `ROSEMARY_HUGE_PAGES=0` turns huge pages off (less memory in Studio), shaders do `mix` in two fused multiply-adds, and web views accept the media-playback setting.
+- On GNOME, a web page does not open where GTK 3 is already loaded, instead of crashing Roblox, and the log lists the loaded libraries.
