@@ -395,6 +395,23 @@ impl ThreadState {
         self.stack.range()
     }
 
+    /// Switched stacks need the regular guest memory check.
+    #[inline]
+    pub(crate) fn store_return(
+        &self,
+        rsp: u64,
+        resume: u64,
+        mem: &mut dyn crate::abi::GuestMemory,
+    ) -> Result<(), machish::Error> {
+        if self.stack.owns_word(rsp) {
+            // SAFETY: the entire word lies in this thread's identity-mapped stack.
+            unsafe { std::ptr::write_unaligned(rsp as *mut u64, resume.to_le()) };
+            Ok(())
+        } else {
+            mem.write(rsp, &resume.to_le_bytes())
+        }
+    }
+
     /// The guest stack pointer as of the last thing that moved it.
     ///
     /// For [`crate::fault`], which asks on a thread that is about to die and wants the
@@ -729,6 +746,7 @@ unsafe extern "C" fn release(value: *mut c_void) {
 }
 
 /// This thread's state, if it has entered guest code before.
+#[inline]
 pub fn current() -> Option<&'static ThreadState> {
     // SAFETY: reading a thread-specific value, which is null or the pointer
     // `install` stored. Dereferencing is sound because `release` is the only
@@ -739,6 +757,7 @@ pub fn current() -> Option<&'static ThreadState> {
 
 /// Give this thread `state`, replacing and freeing whatever it had.
 pub fn install(state: ThreadState) -> &'static ThreadState {
+    darwin::pthread::register_current();
     // Replacing rather than adding: a thread runs one guest at a time, and a
     // second `Vm` built on this thread is a new program, not a second stack for
     // the old one.
@@ -844,16 +863,18 @@ pub struct GuestStart {
     pub arg: u64,
     /// Where the guest's frames go.
     pub stack: StackRequest,
+    qos: (u32, i32),
     /// Set by the new thread once its Darwin id is published. See [`spawn`].
     published: Arc<AtomicBool>,
 }
 
 impl GuestStart {
-    pub fn new(entry: u64, arg: u64, stack: StackRequest) -> Self {
+    pub fn new(entry: u64, arg: u64, stack: StackRequest, qos: (u32, i32)) -> Self {
         Self {
             entry,
             arg,
             stack,
+            qos,
             published: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -911,6 +932,7 @@ extern "C" fn entry(raw: *mut c_void) -> *mut c_void {
         entry,
         arg,
         stack,
+        qos,
         published,
     } = *unsafe { Box::from_raw(raw as *mut GuestStart) };
 
@@ -918,7 +940,9 @@ extern "C" fn entry(raw: *mut c_void) -> *mut c_void {
     // handle the parent is about to be handed has to name a thread whose id the
     // registry already knows.
     darwin::pthread::publish_self();
+    darwin::pthread::apply_start_qos(qos.0, qos.1);
     published.store(true, Ordering::Release);
+    drop(published);
 
     // `sigaltstack` is per thread. Without one here, a fault whose cause has
     // already made this thread's stack unusable takes the report with it.
@@ -943,6 +967,7 @@ extern "C" fn entry(raw: *mut c_void) -> *mut c_void {
 }
 
 /// This thread's state, creating a default one if it has none.
+#[inline]
 pub fn ensure() -> Result<&'static ThreadState, VmError> {
     if let Some(existing) = current() {
         return Ok(existing);
@@ -953,6 +978,25 @@ pub fn ensure() -> Result<&'static ThreadState, VmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_return_address_must_fit_entirely_on_the_owned_stack() {
+        let state = ThreadState::new(GuestStack::bare(THREAD_STACK).unwrap());
+        let stack = state.stack_range();
+        let mut empty = machish::memory::BufferSpace::new(0);
+        let resume = 0x1234_5678_9abc_def0;
+        state
+            .store_return(stack.end - 8, resume, &mut empty)
+            .unwrap();
+        // SAFETY: the last word is inside the mapping retained by state.
+        let word = unsafe { ((stack.end - 8) as *const u64).read_unaligned() };
+        assert_eq!(u64::from_le(word), resume);
+        for rsp in [stack.start - 1, stack.end - 7, u64::MAX] {
+            assert!(state.store_return(rsp, resume, &mut empty).is_err());
+        }
+        let supplied = GuestStack::supplied(stack.end, THREAD_STACK as u64);
+        assert!(!supplied.owns_word(stack.end - 8));
+    }
 
     /// The guard restores, rather than clearing.
     ///

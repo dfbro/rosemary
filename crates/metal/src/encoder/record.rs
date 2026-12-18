@@ -635,15 +635,40 @@ unsafe extern "C" fn present_drawable_q(receiver: Id, _sel: Sel, drawable: Id) {
     if drawable.is_null() || !crate::present::submit(drawable) {
         return;
     }
+    queue_present(receiver, drawable);
+}
+
+/// `-presentDrawable:atTime:` and `-presentDrawable:afterMinimumDuration:`:
+/// the timing is given to the drawable now, as the untimed form takes it.
+fn present_drawable_timed_q(receiver: Id, drawable: Id, timing: crate::present::Timing) {
+    if drawable.is_null() || !crate::present::submit_timed(drawable, timing) {
+        return;
+    }
+    queue_present(receiver, drawable);
+}
+
+fn queue_present(receiver: Id, drawable: Id) {
     let drawable = OwnedObjcRef::retain(drawable);
     let receiver = hold_object(receiver);
     enqueue(Job::new(move || push_present(receiver as Id, drawable)));
     send();
 }
 
-unsafe extern "C" fn present_drawable_at_time_q(receiver: Id, sel: Sel, drawable: Id, _at: f64) {
-    // SAFETY: the runtime presents immediately, as the untimed form does.
-    unsafe { present_drawable_q(receiver, sel, drawable) }
+unsafe extern "C" fn present_drawable_at_time_q(receiver: Id, _sel: Sel, drawable: Id, at: f64) {
+    present_drawable_timed_q(receiver, drawable, crate::present::Timing::At(at));
+}
+
+unsafe extern "C" fn present_drawable_after_minimum_duration_q(
+    receiver: Id,
+    _sel: Sel,
+    drawable: Id,
+    duration: f64,
+) {
+    present_drawable_timed_q(
+        receiver,
+        drawable,
+        crate::present::Timing::AfterMinimumDuration(duration),
+    );
 }
 
 /// A compute encoder is made now, and the barrier over the work before it is
@@ -1143,6 +1168,11 @@ pub(super) fn install() {
         command,
         "presentDrawable:atTime:",
         present_drawable_at_time_q as *const c_void,
+    );
+    replace(
+        command,
+        "presentDrawable:afterMinimumDuration:",
+        present_drawable_after_minimum_duration_q as *const c_void,
     );
     replace(
         command,

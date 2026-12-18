@@ -1865,9 +1865,6 @@ pub(super) unsafe extern "C" fn new_render_encoder(receiver: Id, _sel: Sel, desc
         return std::ptr::null_mut();
     }
     let encoder = new_encoder(receiver, Kind::Render);
-    if encoder.is_null() {
-        return encoder;
-    }
     // SAFETY: `MTLRenderPassDescriptor` is this crate's class.
     let described = unsafe { object::body::<RenderPassDescriptor>(descriptor) };
     begin_render_pass(encoder, described, false);

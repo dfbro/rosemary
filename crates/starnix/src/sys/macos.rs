@@ -691,6 +691,7 @@ pub fn peer(fd: RawFd) -> Option<Peer> {
     Some(Peer {
         pid: (rc == 0 && pid > 0).then_some(pid),
         uid,
+        gid,
     })
 }
 
