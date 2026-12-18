@@ -100,6 +100,23 @@ pub fn exclude_from_fork(address: usize, len: usize) -> io::Result<()> {
     }
 }
 
+pub fn disable_huge_pages() -> io::Result<()> {
+    // SAFETY: a plain system call on this process.
+    match unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+pub fn huge_pages_allowed() -> bool {
+    // SAFETY: a plain query of this process.
+    if unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) } > 0 {
+        return false;
+    }
+    std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+        .is_ok_and(|modes| !modes.contains("[never]"))
+}
+
 pub fn forbid_huge_pages(address: usize, len: usize) {
     // SAFETY: advice over the caller's own mapping; it reads and writes nothing.
     unsafe { libc::madvise(address as *mut libc::c_void, len, libc::MADV_NOHUGEPAGE) };
