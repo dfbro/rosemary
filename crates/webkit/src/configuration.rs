@@ -635,6 +635,16 @@ unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> u8 {
 
 unsafe extern "C" fn ignore_flag(_receiver: Id, _sel: Sel, _value: u8) {}
 
+unsafe extern "C" fn media_types_requiring_user_action(_receiver: Id, _sel: Sel) -> usize {
+    0
+}
+
+unsafe extern "C" fn set_media_types_requiring_user_action(
+    _receiver: Id,
+    _sel: Sel,
+    _types: usize,
+) {}
+
 pub fn install() {
     let configuration = configuration_class();
     crate::methods!(configuration, {
@@ -651,6 +661,8 @@ pub fn install() {
         "setPreferences:" => set_preferences, c"v24@0:8@16";
         "applicationNameForUserAgent" => application_name, c"@16@0:8";
         "setApplicationNameForUserAgent:" => set_application_name, c"v24@0:8@16";
+        "mediaTypesRequiringUserActionForPlayback" => media_types_requiring_user_action, c"Q16@0:8";
+        "setMediaTypesRequiringUserActionForPlayback:" => set_media_types_requiring_user_action, c"v24@0:8Q16";
     });
 
     let controller = controller_class();
