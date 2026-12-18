@@ -1,3 +1,3 @@
-- Rosemary 0.6.0: Roblox opens again. Since 18 December it asks for a timed present (`presentDrawable:afterMinimumDuration:`) that the earlier build did not have, and it closed as the first frame drew.
-- From QuadraHQ/rosemary-fork: Studio's floating panels dock again on Wayland, `ROSEMARY_HUGE_PAGES=0` turns huge pages off (less memory in Studio), shaders do `mix` in two fused multiply-adds, and web views accept the media-playback setting.
-- On GNOME, a web page does not open where GTK 3 is already loaded, instead of crashing Roblox, and the log lists the loaded libraries.
+- Full screen runs at full speed again. In 26.1.4.0, a frame Roblox timed with `presentDrawable:afterMinimumDuration:` waited for the screen to let the previous frame go, which in full screen only happens when the next frame arrives, so the game ran at about 10 FPS. The minimum duration now counts from when the previous frame was handed to the window (upstream 86870465, microlift/rosemary#350).
+- The window buttons stay in step with the window on Wayland (upstream 73164d01).
+- The rest is the same as 26.1.4.0.
