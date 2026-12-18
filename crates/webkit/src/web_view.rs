@@ -2100,6 +2100,12 @@ unsafe extern "C" fn redo(receiver: Id, _sel: Sel, _sender: Id) {
     editing(receiver, c"Redo");
 }
 
+unsafe extern "C" fn allows_link_preview(_receiver: Id, _sel: Sel) -> u8 {
+    0
+}
+
+unsafe extern "C" fn set_allows_link_preview(_receiver: Id, _sel: Sel, _allows: u8) {}
+
 pub fn install() {
     let view = objc::class::lookup(c"NSView").expect("AppKit registers NSView");
     // Registered as a view with no storage of its own: a guest subclass lays
@@ -2130,6 +2136,8 @@ pub fn install() {
         "evaluateJavaScript:completionHandler:" => evaluate_javascript, c"v32@0:8@16@?24";
         "customUserAgent" => custom_user_agent, c"@16@0:8";
         "setCustomUserAgent:" => set_custom_user_agent, c"v24@0:8@16";
+        "allowsLinkPreview" => allows_link_preview, c"c16@0:8";
+        "setAllowsLinkPreview:" => set_allows_link_preview, c"v24@0:8c16";
         "pageZoom" => page_zoom, c"d16@0:8";
         "setPageZoom:" => set_page_zoom, c"v24@0:8d16";
         "setValue:forKey:" => set_value_for_key, c"v32@0:8@16@24";
