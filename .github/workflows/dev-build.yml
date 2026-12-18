@@ -1,21 +1,23 @@
 name: dev-build
 
-# Every push to dev_production rebuilds Ginrose's Rosemary and replaces the
-# files of the dev-production pre-release, which Ginrose's "ginrose-rosemary
-# dev" source downloads. tools/ginrose/ is a copy of the build script and
-# symbol list of nunreasonable/ginrose, kept here so that this repository
-# builds on its own; keep it in step with that repository's tools/.
+# A tag nikkhea-AA.X.Y.Z on dev_production builds Ginrose's Rosemary as the
+# pre-release Nikkhea of that tag, which Ginrose's Nikkhea source lists, and
+# also replaces the files of the dev-production pre-release, which Ginrose
+# 26.1.4.0 and older download as "ginrose-rosemary dev". tools/ginrose/ is a
+# copy of the build script and symbol list of nunreasonable/ginrose, kept here
+# so that this repository builds on its own; keep it in step with that
+# repository's tools/.
 on:
   push:
-    branches: [dev_production]
-  workflow_dispatch:
+    tags: ["nikkhea-[0-9]*"]
 
 permissions:
   contents: read
 
+# Each tag is its own release, so no run cancels another.
 concurrency:
   group: dev-build
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -45,10 +47,11 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-    # A newer push cancels this run, so an older build never replaces a newer.
+    # Queued in tag order, so an older build never replaces a newer one in
+    # dev-production.
     concurrency:
       group: dev-publish
-      cancel-in-progress: true
+      cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -58,6 +61,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -eu
           cd files
@@ -74,7 +78,18 @@ jobs:
             echo
             echo "Built for any x86-64-v2 CPU (x86_64) or any aarch64 CPU with the \`fullnative\` profile, needing glibc 2.39 or newer. Source: this tag (\`dev-production\`)."
           } > ../body.md
+          version=${TAG#nikkhea-}
+          {
+            echo "**Nikkhea $version: a \`dev_production\` build.** Not an official release. This is Ginrose's Rosemary as tested in games, after it worked in Arthemis (\`dev_unstable\`), still being watched before it goes into a release. It can break."
+            echo
+            echo "Built on $date from [\`$short\`](https://github.com/$GH_REPO/commit/$SHA) of \`dev_production\`."
+            echo
+            echo "It is for native Ginrose installs only; the Flatpak runs the Rosemary it comes with. In Ginrose's System tab, pick Nikkhea and press Download. To go back, pick ginrose-rosemary."
+            echo
+            echo "Built for any x86-64-v2 CPU (x86_64) or any aarch64 CPU with the \`fullnative\` profile, needing glibc 2.39 or newer. Source: this tag (\`$TAG\`)."
+          } > ../nikkhea.md
           cd ..
+          gh release create "$TAG" --verify-tag --prerelease --latest=false --title "Nikkhea $version (dev_production)" --notes-file nikkhea.md files/*
           # The tag moves to the built commit; the release is created on the
           # first run.
           gh api -X PATCH "repos/$GH_REPO/git/refs/tags/dev-production" -f sha="$SHA" -F force=true >/dev/null \
