@@ -1,6 +1,8 @@
 name: build-fedora44-native
 
 on:
+  push:
+    branches: [build/fedora44-native]
   workflow_dispatch:
 
 permissions:
@@ -20,7 +22,7 @@ jobs:
           dnf -y install \
             git curl ca-certificates gcc gcc-c++ clang make cmake pkgconf-pkg-config \
             libcurl-devel zlib-devel libxkbcommon-devel wayland-devel SDL3-devel \
-            binutils findutils tar
+            binutils findutils tar file
 
       - name: Checkout repository
         uses: actions/checkout@v7
