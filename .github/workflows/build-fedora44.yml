@@ -1,0 +1,57 @@
+name: build-fedora44-native
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: native binary (fedora 44, znver4)
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:44
+    timeout-minutes: 90
+    steps:
+      - name: Install Fedora 44 build dependencies
+        run: |
+          set -euo pipefail
+          dnf -y install \
+            git curl ca-certificates gcc gcc-c++ clang make cmake pkgconf-pkg-config \
+            libcurl-devel zlib-devel libxkbcommon-devel wayland-devel SDL3-devel \
+            binutils findutils tar
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustc" --version
+          "$HOME/.cargo/bin/cargo" --version
+
+      - name: Build native rosemary binary (znver4, LTO, cgu=1, unwind)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C target-cpu=znver4"
+          CARGO_PROFILE_RELEASE_LTO: "thin"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+          CFLAGS_x86_64_unknown_linux_gnu: "-O3 -march=znver4"
+          CXXFLAGS_x86_64_unknown_linux_gnu: "-O3 -march=znver4"
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --package rosemary --bin rosemary --target x86_64-unknown-linux-gnu
+          strip target/x86_64-unknown-linux-gnu/release/rosemary
+          ls -lh target/x86_64-unknown-linux-gnu/release/rosemary
+          file target/x86_64-unknown-linux-gnu/release/rosemary
+          ldd target/x86_64-unknown-linux-gnu/release/rosemary
+          sha256sum target/x86_64-unknown-linux-gnu/release/rosemary
+
+      - name: Upload native binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: rosemary-fedora44-znver4
+          path: target/x86_64-unknown-linux-gnu/release/rosemary
+          if-no-files-found: error
