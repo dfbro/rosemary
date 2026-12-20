@@ -89,14 +89,18 @@ jobs:
           export HOME="$RUNNER_TEMP/home" ROSEMARY_PREFIX_SETUP=none ROSEMARY_LAUNCHER_TRACE=1
           mkdir -p "$HOME" smoke
           tar -xzf result-steam/*.tar.gz -C smoke
-          out=$(smoke/Rosemary/bin/rosemary run /nonexistent 2>&1 || true)
-          echo "$out"
-          grep -q "bundled glibc" <<<"$out"
-          grep -q "No such file" <<<"$out"
-          out=$(APPIMAGE_EXTRACT_AND_RUN=1 ./result-appimage run /nonexistent 2>&1 || true)
-          echo "$out"
-          grep -q "No such file" <<<"$out"
-          smoke/Rosemary/rosemary-steam getnativepath /some/path | grep -qx /some/path
+          if grep -qi avx512f /proc/cpuinfo || [ "${{ matrix.arch }}" != "x86_64" ]; then
+            out=$(smoke/Rosemary/bin/rosemary run /nonexistent 2>&1 || true)
+            echo "$out"
+            grep -q "bundled glibc" <<<"$out"
+            grep -q "No such file" <<<"$out"
+            out=$(APPIMAGE_EXTRACT_AND_RUN=1 ./result-appimage run /nonexistent 2>&1 || true)
+            echo "$out"
+            grep -q "No such file" <<<"$out"
+            smoke/Rosemary/rosemary-steam getnativepath /some/path | grep -qx /some/path
+          else
+            echo "Skipping smoke execution on non-AVX-512 runner (binary targets znver4)"
+          fi
 
       - name: Collect
         id: collect
