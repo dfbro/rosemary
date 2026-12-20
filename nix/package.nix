@@ -82,7 +82,7 @@ let
     # fork) itself, so there is no hash to bump on every update.
     cargoExtraArgs = "--locked --package rosemary --bin rosemary";
     CARGO_PROFILE = if buildType == "debug" then "dev" else "release";
-    RUSTFLAGS = lib.optionalString (buildType == "release" && stdenv.hostPlatform.isx86_64) "-C target-cpu=znver4";
+    RUSTFLAGS = lib.optionalString (buildType == "release" && stdenv.hostPlatform.isx86_64) "-C target-cpu=x86-64-v3";
     CARGO_PROFILE_RELEASE_LTO = lib.optionalString (buildType == "release") "thin";
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS = lib.optionalString (buildType == "release") "1";
 
