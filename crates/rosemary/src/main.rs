@@ -129,8 +129,17 @@ fn choose(path: &str, backend: Backend) -> Result<Engine, String> {
         None => Ok(engine),
     };
     match backend {
-        Backend::Auto => Engine::select(&bytes)
-            .ok_or_else(|| "no slice this runtime can run or recompile".to_string()),
+        // Each backend's own reason, so the message names what is missing.
+        Backend::Auto => Engine::select(&bytes).ok_or_else(|| {
+            let why: Vec<String> = [Engine::Native, Engine::Emulated]
+                .into_iter()
+                .filter_map(|engine| engine.refusal(&bytes))
+                .collect();
+            match why.is_empty() {
+                true => "no slice this runtime can run or recompile".to_string(),
+                false => why.join("; "),
+            }
+        }),
         Backend::Native => forced(Engine::Native),
         Backend::Emulated(Emulation::X86_64Strict) => forced(Engine::Emulated),
         // A translated process on an Apple silicon Mac runs a child's x86-64
