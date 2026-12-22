@@ -130,6 +130,10 @@ fn create(gpu: &Gpu, descriptor: &SamplerDescriptor) -> Option<vk::Sampler> {
         .max_anisotropy(anisotropy)
         .compare_enable(descriptor.compare_function != 0)
         .compare_op(compare_op(descriptor.compare_function))
+        .mip_lod_bias(match descriptor.mip_filter {
+            0 => 0.0,
+            _ => crate::framegen::lod_bias(),
+        })
         .min_lod(min_lod)
         .max_lod(max_lod)
         .border_color(border)

@@ -94,6 +94,8 @@ struct DeviceCapabilities {
     extended_dynamic_state: bool,
     dynamic_rendering: bool,
     dynamic_raster: bool,
+    /// Frame generation's library reads buffers by address.
+    buffer_device_address: bool,
 }
 
 /// What `VK_KHR_depth_stencil_resolve` - core in Vulkan 1.2 - can do on this
@@ -437,6 +439,7 @@ fn create_device(
         sampler_mirror_clamp_to_edge: capabilities.sampler_mirror_clamp_to_edge.into(),
         host_query_reset: capabilities.host_query_reset.into(),
         timeline_semaphore: capabilities.timeline_semaphores.into(),
+        buffer_device_address: capabilities.buffer_device_address.into(),
         ..Default::default()
     };
     let mut v13 = vk::PhysicalDeviceVulkan13Features {
@@ -700,6 +703,19 @@ impl Gpu {
         if pushes {
             enabled.push(ash::khr::push_descriptor::NAME.as_ptr());
         }
+        let generation = crate::framegen::device_extensions(instance, physical);
+        let generates = !generation.is_empty() && generation.iter().all(|name| has(name));
+        if generates {
+            for name in &generation {
+                // SAFETY: every pointer in the list is a live C string.
+                let listed = enabled
+                    .iter()
+                    .any(|&other| unsafe { std::ffi::CStr::from_ptr(other) } == *name);
+                if !listed {
+                    enabled.push(name.as_ptr());
+                }
+            }
+        }
         if target.vulkan_version < (1, 2) {
             if target.storage_buffer8_bit_access
                 || target.uniform_and_storage_buffer8_bit_access
@@ -938,8 +954,12 @@ impl Gpu {
                 extended_dynamic_state,
                 dynamic_rendering,
                 dynamic_raster,
+                buffer_device_address: generates,
             },
         )?;
+        if generates {
+            crate::framegen::device_created(device.handle());
+        }
         // SAFETY: the family was requested above with one queue.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         // SAFETY: the physical device belongs to this live instance.

@@ -6,6 +6,8 @@ pub(crate) struct Texture {
     pub gpu: &'static Gpu,
     pub descriptor: TextureDescriptor,
     pub image: GpuImage,
+    /// Whether a layer shows this texture.
+    pub drawable: bool,
     /// The texture a texture view sees into, retained, or null for a texture
     /// which owns its image.
     pub parent: Id,
@@ -220,6 +222,7 @@ pub(crate) fn new_internal_attachment(
                 ..TextureDescriptor::default()
             },
             image,
+            drawable: false,
             parent: std::ptr::null_mut(),
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
@@ -257,6 +260,7 @@ pub(crate) fn new_texture_in(
             gpu,
             descriptor,
             image,
+            drawable: false,
             parent: std::ptr::null_mut(),
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
@@ -317,6 +321,7 @@ pub(crate) fn drawable_texture(gpu: &'static Gpu, image: GpuImage, pixel_format:
             gpu,
             descriptor,
             image,
+            drawable: true,
             parent: std::ptr::null_mut(),
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
@@ -1063,6 +1068,7 @@ fn texture_view(
             gpu: texture.gpu,
             descriptor,
             image,
+            drawable: false,
             parent: objc::arc::retain(owner),
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
@@ -1161,6 +1167,7 @@ pub(super) unsafe extern "C" fn buffer_new_texture(
                 width: descriptor.width.max(1) as u32,
                 ..GpuImage::none()
             },
+            drawable: false,
             parent: std::ptr::null_mut(),
             attachment_views: Mutex::default(),
             texel_view,

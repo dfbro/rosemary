@@ -147,6 +147,7 @@ pub(crate) struct Submission {
     /// The parallel render sub-encoders' command buffers this one executed.
     pub(super) secondaries: Vec<gpu::SecondaryContext>,
     pub(super) captures: Vec<crate::capture::Capture>,
+    pub(super) scene_depths: Vec<std::sync::Arc<crate::swapchain::BackingImageLease>>,
     pub(super) completed_handlers: Vec<OwnedBlock>,
     pub(super) presents: Vec<OwnedObjcRef>,
     pub(super) object: OwnedObjcRef,
@@ -249,6 +250,7 @@ impl Submission {
         // The work has completed, so everything the recording referred to and every
         // transient object it created can go.
         crate::capture::finish(self.gpu, std::mem::take(&mut self.captures));
+        self.scene_depths.clear();
         for framebuffer in self.framebuffers.drain(..) {
             // SAFETY: the submission finished before this point.
             unsafe { self.gpu.device.destroy_framebuffer(framebuffer, None) };

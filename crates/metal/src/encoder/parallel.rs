@@ -93,6 +93,7 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
             secondary: true,
             secondary_closed: false,
             captures: Vec::new(),
+            scene_depths: Vec::new(),
             scheduled_handlers: Vec::new(),
             completed_handlers: Vec::new(),
             presents: Vec::new(),

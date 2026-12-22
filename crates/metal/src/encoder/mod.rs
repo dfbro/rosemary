@@ -3,6 +3,7 @@ mod blit;
 mod command_buffer;
 mod compute;
 mod depth_bias;
+mod framegen;
 mod guest_state;
 mod hazards;
 mod parallel;
@@ -15,6 +16,7 @@ mod state;
 mod target;
 mod viewport;
 mod visibility;
+mod watch;
 
 use bind::*;
 use blit::*;
@@ -302,6 +304,9 @@ pub(crate) struct CommandBuffer {
     secondary_closed: bool,
     /// `ROSEMARY_PASS_OUT`: attachment readbacks written once the work is done.
     captures: Vec<crate::capture::Capture>,
+    /// Frame generation's depth copies this command buffer writes, kept
+    /// until the work is done.
+    scene_depths: Vec<std::sync::Arc<crate::swapchain::BackingImageLease>>,
     scheduled_handlers: Vec<OwnedBlock>,
     completed_handlers: Vec<OwnedBlock>,
     /// Drawables `-presentDrawable:` asked for, presented once the work is done.
@@ -382,6 +387,23 @@ pub(crate) struct Encoder {
     /// and the ordinal the capture of this pass is named by.
     capture_targets: Vec<crate::capture::Target>,
     capture_pass: Option<u64>,
+    /// `ROSEMARY_TRACE_BOUND_BYTES`: the pass whose first draw is still to be
+    /// reported, and the last `-setBytes:` copy at the watched index.
+    watched_pass: Option<String>,
+    watched_bytes: Option<Vec<u8>>,
+    /// Frame generation: whether this pass's camera is still to be read,
+    /// where its depth goes, and the last `-setBytes:` copy where that
+    /// camera is.
+    scene_pass: bool,
+    scene_depth: Option<framegen::SceneDepth>,
+    /// The texture this pass resolves the scene into, or null.
+    scene_color: Id,
+    scene_bytes: Option<Vec<u8>>,
+    /// Whether this pass draws the scene smaller, and must be given its own
+    /// copy of the constants that say so before the next draw; and what the
+    /// program itself bound where each stage has that copy.
+    fraction_stale: bool,
+    fraction_of: [Option<BufferBinding>; 3],
     /// Where the pass being recorded writes its visibility results.
     visibility: Option<VisibilityTarget>,
     /// The pipeline variant the last draw or dispatch used, with the state

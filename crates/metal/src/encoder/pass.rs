@@ -273,6 +273,11 @@ pub(super) struct ResolveTarget {
     slice: u32,
 }
 
+/// Whether a color attachment resolves into a texture when its pass ends.
+pub(super) fn resolve_attachment_target(color: &AttachmentDescriptor) -> bool {
+    resolves(color.store_action) && !color.resolve_texture.is_null()
+}
+
 pub(super) fn resolve_attachment(
     color: &AttachmentDescriptor,
     format: vk::Format,
@@ -1191,7 +1196,9 @@ pub(super) fn record_pass_defaults(
     viewports: &mut ViewportState,
 ) {
     depth_bias.record(device, command_buffer, DepthBias::NONE);
+    let aside = viewports.aside;
     *viewports = ViewportState::new(area);
+    viewports.aside = aside;
     // SAFETY: recording into a command buffer inside the pass.
     unsafe {
         device.cmd_set_blend_constants(command_buffer, &[0.0; 4]);
@@ -1288,6 +1295,12 @@ pub(crate) fn begin_render_pass(
         extent: vk::Extent2D { width, height },
     };
     trace_pass(&key, width, height);
+    encoder.watched_pass = super::watch::pass(key.depth.is_some(), width, height, key.samples);
+    if secondary {
+        super::framegen::parallel_pass(descriptor, gpu, width, height);
+    } else {
+        super::framegen::pass(encoder, descriptor, width, height);
+    }
     encoder.capture_pass = crate::capture::claim();
     encoder.resolve_mask = resolve_mask;
     encoder.depth_resolve = key.depth_resolve;

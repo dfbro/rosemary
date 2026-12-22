@@ -380,6 +380,11 @@ fn instance_extensions(
             wanted.push(name);
         }
     }
+    for name in crate::framegen::instance_extensions() {
+        if has(name) && !wanted.contains(&name) {
+            wanted.push(name);
+        }
+    }
     if has(ash::khr::get_surface_capabilities2::NAME) && has(ash::ext::surface_maintenance1::NAME) {
         wanted.push(ash::khr::get_surface_capabilities2::NAME);
         wanted.push(ash::ext::surface_maintenance1::NAME);
@@ -403,6 +408,20 @@ pub fn surface_api() -> Option<&'static ash::khr::surface::Instance> {
 /// The instance every device is made from.
 pub(crate) fn instance() -> Option<&'static Instance> {
     Some(&STATE.get()?.as_ref().ok()?.instance)
+}
+
+/// The loader's `vkGetInstanceProcAddr`, for a library that loads the rest
+/// of Vulkan itself.
+pub(crate) fn instance_proc() -> Option<vk::PFN_vkGetInstanceProcAddr> {
+    Some(
+        STATE
+            .get()?
+            .as_ref()
+            .ok()?
+            .entry
+            .static_fn()
+            .get_instance_proc_addr,
+    )
 }
 
 /// The raw `VkInstance`, for SDL to make a surface against.

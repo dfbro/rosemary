@@ -44,6 +44,9 @@ pub(super) unsafe extern "C" fn set_buffer<const STAGE: usize>(
 ) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { object::body::<Encoder>(receiver) };
+    if encoder.viewports.aside.smaller() {
+        super::framegen::rebinding(encoder, STAGE, index);
+    }
     encoder.dirty.insert(Table::Buffers, STAGE, index as usize);
     let Some(slot) = encoder.buffers[STAGE].get_mut(index as usize) else {
         // Metal retains what an encoder binds, and a guest is entitled to
@@ -99,6 +102,9 @@ pub(super) unsafe extern "C" fn set_bytes<const STAGE: usize>(
 ) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { object::body::<Encoder>(receiver) };
+    if encoder.viewports.aside.smaller() {
+        super::framegen::rebinding(encoder, STAGE, index);
+    }
     if bytes.is_null() || length == 0 || length > SET_BYTES_LIMIT {
         gpu::trace(format!("setBytes:length:atIndex: refused {length} byte(s)"));
         return;
@@ -107,6 +113,12 @@ pub(super) unsafe extern "C" fn set_bytes<const STAGE: usize>(
     stats::add(Counter::SetBytesBytes, length);
     // SAFETY: the guest promised `length` readable bytes.
     let source = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
+    if super::watch::wants_copy(STAGE, index) {
+        encoder.watched_bytes = Some(source.to_vec());
+    }
+    if super::framegen::wants_copy(STAGE, index) {
+        encoder.scene_bytes = Some(source.to_vec());
+    }
     let Some((buffer, offset)) = encoder.command().upload(source) else {
         return;
     };
@@ -131,6 +143,9 @@ pub(super) unsafe extern "C" fn set_buffer_offset<const STAGE: usize>(
 ) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { object::body::<Encoder>(receiver) };
+    if encoder.viewports.aside.smaller() {
+        super::framegen::rebinding(encoder, STAGE, index);
+    }
     encoder.dirty.insert(Table::Buffers, STAGE, index as usize);
     if let Some(slot) = encoder.buffers[STAGE].get_mut(index as usize) {
         slot.offset = offset;

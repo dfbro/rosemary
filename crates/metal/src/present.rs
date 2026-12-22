@@ -1400,6 +1400,21 @@ fn show(drawable: Id, described: &Drawable) -> PresentAttempt {
             .into_iter()
             .map(|rect| (frame.window as usize, crate::swapchain::Region::from(rect)))
             .collect();
+    crate::framegen::before_present(
+        described.gpu,
+        drawable as usize,
+        &texture.image,
+        |generated| {
+            let shown = crate::swapchain::present_backing_nonblocking(
+                described.gpu,
+                described.layer as usize,
+                &frame,
+                generated,
+                &covered,
+            );
+            matches!(shown, Ok(Some(true)))
+        },
+    );
     let owner = objc::arc::retain(drawable) as usize;
     match crate::swapchain::present_owned(
         described.gpu,

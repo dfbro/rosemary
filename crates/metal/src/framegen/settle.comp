@@ -1,0 +1,48 @@
+#version 450
+// Built with: glslang -V --target-env vulkan1.1 settle.comp -o settle.spv
+// DLSS's picture where its history can be trusted, the drawn one, put back
+// where it was aside from, elsewhere.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Push {
+    // The picture's size as drawn, and as shown.
+    vec2 size;
+    vec2 whole;
+    vec2 aside;
+} pc;
+layout(binding = 0) uniform sampler2D made;
+layout(binding = 1) uniform sampler2D drawn;
+layout(binding = 2) uniform sampler2D distrust;
+layout(binding = 3, rgba16f) uniform writeonly image2D settled;
+
+// Catmull-Rom, kept within the four nearest pixels so that edges do not
+// ring: a plain linear read would soften what DLSS is not used for.
+vec4 sharp(vec2 at) {
+    vec2 corner = floor(at - 0.5);
+    vec2 f = at - 0.5 - corner;
+    vec2 weights[4] = vec2[](
+        f * (-0.5 + f * (1.0 - 0.5 * f)),
+        1.0 + f * f * (-2.5 + 1.5 * f),
+        f * (0.5 + f * (2.0 - 1.5 * f)),
+        f * f * (-0.5 + 0.5 * f));
+    vec4 sum = vec4(0.0), low = vec4(1.0), high = vec4(0.0);
+    ivec2 last = ivec2(pc.size) - 1;
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++) {
+            vec4 c = texelFetch(drawn, clamp(ivec2(corner) + ivec2(x, y) - 1, ivec2(0), last), 0);
+            sum += c * weights[x].x * weights[y].y;
+            if ((x == 1 || x == 2) && (y == 1 || y == 2)) {
+                low = min(low, c);
+                high = max(high, c);
+            }
+        }
+    return clamp(sum, low, high);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(vec2(pixel), pc.whole))) return;
+    vec4 a = texelFetch(made, pixel, 0);
+    vec2 at = (vec2(pixel) + 0.5) / pc.whole;
+    vec4 b = sharp(at * pc.size + pc.aside);
+    imageStore(settled, pixel, mix(a, b, textureLod(distrust, at, 0.0).r));
+}

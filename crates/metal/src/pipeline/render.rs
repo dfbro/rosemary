@@ -272,6 +272,9 @@ pub(crate) struct RenderPipeline {
     /// Whether a shader writes a buffer or texture it is bound, rather than
     /// only the pass's attachments.
     pub writes_resources: bool,
+    /// Whether it covers the picture with a shape, and reads other pictures
+    /// where that shape says rather than where the pixel is (`covers`).
+    pub covers_picture: bool,
     /// Parallel to `resources`.
     pub inline_samplers: Vec<vk::Sampler>,
     /// Metal buffer indices which feed vertex attributes rather than a
@@ -458,6 +461,8 @@ impl RenderPipeline {
                     metal_translate::ir::Access::Write | metal_translate::ir::Access::ReadWrite
                 )
             }),
+            covers_picture: super::covers::covers_picture(&vertex.words)
+                && !super::covers::reads_frag_coord(&fragment.words),
             resources,
             inline_samplers,
             vertex_streams,

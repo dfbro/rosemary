@@ -1,0 +1,44 @@
+#version 450
+// Built with: glslang -V --target-env vulkan1.1 trust.comp -o trust.spv
+// Which way each pixel came, and whether that explains it at all. The
+// camera's motion is right for the world; what follows the camera, such as
+// the player's own body, stays where it is on the screen. Anything neither
+// explains has no history worth keeping.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Push {
+    vec2 size;
+    // Between where the last frame and this one were drawn aside.
+    vec2 shift;
+    float low, high;
+} pc;
+layout(binding = 0) uniform sampler2D current;
+layout(binding = 1) uniform sampler2D previous;
+layout(binding = 2) uniform sampler2D camera;
+layout(binding = 3, rg32f) uniform writeonly image2D motion;
+layout(binding = 4, r32f) uniform writeonly image2D distrust;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(vec2(pixel), pc.size))) return;
+    vec2 centre = vec2(pixel) + 0.5;
+    vec2 moved = texelFetch(camera, pixel, 0).xy;
+    vec3 sum = vec3(0.0), squares = vec3(0.0);
+    float byCamera = 0.0, byStill = 0.0;
+    for (int y = -4; y <= 4; y += 2)
+        for (int x = -4; x <= 4; x += 2) {
+            vec2 p = centre + vec2(x, y);
+            vec3 now = textureLod(current, p / pc.size, 0.0).rgb;
+            vec3 a = now - textureLod(previous, (p + moved + pc.shift) / pc.size, 0.0).rgb;
+            vec3 b = now - textureLod(previous, (p + pc.shift) / pc.size, 0.0).rgb;
+            byCamera += dot(a, a);
+            byStill += dot(b, b);
+            sum += now;
+            squares += now * now;
+        }
+    // The detail there is to get wrong: a flat wall matches anything.
+    float spread = dot(squares - sum * sum / 25.0, vec3(1.0));
+    bool still = byStill < byCamera * 0.5;
+    float wrong = min(byCamera, byStill) / (spread + 25.0 * 0.0004);
+    imageStore(motion, pixel, vec4(still ? vec2(0.0) : moved, 0.0, 0.0));
+    imageStore(distrust, pixel, vec4(smoothstep(pc.low, pc.high, wrong)));
+}

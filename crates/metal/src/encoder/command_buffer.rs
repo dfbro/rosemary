@@ -77,6 +77,7 @@ pub(super) unsafe extern "C" fn new_command_buffer(receiver: Id, _sel: Sel) -> I
             secondary: false,
             secondary_closed: false,
             captures: Vec::new(),
+            scene_depths: Vec::new(),
             scheduled_handlers: Vec::new(),
             completed_handlers: Vec::new(),
             presents: Vec::new(),
@@ -533,6 +534,7 @@ unsafe fn commit_with(receiver: Id, _sel: Sel, copied: Option<Vec<CopiedRange>>)
         framebuffers: std::mem::take(&mut command.framebuffers),
         secondaries: std::mem::take(&mut command.secondaries),
         captures: std::mem::take(&mut command.captures),
+        scene_depths: std::mem::take(&mut command.scene_depths),
         completed_handlers: std::mem::take(&mut command.completed_handlers),
         presents: std::mem::take(&mut command.presents),
         object: OwnedObjcRef::retain(receiver),
@@ -643,6 +645,7 @@ pub(super) unsafe extern "C" fn present_drawable(receiver: Id, _sel: Sel, drawab
 }
 
 pub(super) fn push_present(receiver: Id, drawable: OwnedObjcRef) {
+    crate::framegen::presenting(drawable.as_id() as usize);
     // SAFETY: a command buffer of this crate's.
     unsafe { object::body::<CommandBuffer>(receiver) }
         .presents

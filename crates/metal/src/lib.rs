@@ -8,6 +8,7 @@ mod device;
 mod encoder;
 mod event;
 mod exports;
+mod framegen;
 mod gpu;
 mod hash;
 mod heap;

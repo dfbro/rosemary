@@ -8,7 +8,69 @@ enum Scissors {
     Array(Vec<vk::Rect2D>),
 }
 
+/// Where viewports of this whole size are drawn instead: on this share of
+/// the picture, from its top left, and this many pixels right and down.
+#[derive(Clone, Copy)]
+pub(super) struct Aside {
+    pub offset: [f32; 2],
+    pub scale: [f32; 2],
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Default for Aside {
+    fn default() -> Self {
+        Self {
+            offset: [0.0; 2],
+            scale: [1.0; 2],
+            width: 0.0,
+            height: 0.0,
+        }
+    }
+}
+
+impl Aside {
+    pub(super) fn smaller(&self) -> bool {
+        self.scale != [1.0; 2]
+    }
+
+    fn apply(&self, viewport: &vk::Viewport) -> vk::Viewport {
+        let mut moved = *viewport;
+        // A smaller picture has every part of it smaller.
+        if self.smaller() || (viewport.width, viewport.height.abs()) == (self.width, self.height) {
+            moved.x = viewport.x * self.scale[0] + self.offset[0];
+            moved.y = viewport.y * self.scale[1] + self.offset[1];
+            moved.width *= self.scale[0];
+            moved.height *= self.scale[1];
+        }
+        moved
+    }
+
+    /// A scissor over the same part of the picture, no pixel short.
+    fn cut(&self, rect: &vk::Rect2D) -> vk::Rect2D {
+        if !self.smaller() {
+            return *rect;
+        }
+        let axis = |start: i32, length: u32, scale: f32| {
+            let end = (f64::from(start) + f64::from(length)) * f64::from(scale);
+            let start = (f64::from(start) * f64::from(scale)).floor();
+            // The scale is a ratio of whole sizes: its rounding is not a pixel.
+            (start as i32, ((end - 0.01).ceil() - start).max(0.0) as u32)
+        };
+        let (x, width) = axis(rect.offset.x, rect.extent.width, self.scale[0]);
+        let (y, height) = axis(rect.offset.y, rect.extent.height, self.scale[1]);
+        vk::Rect2D {
+            offset: vk::Offset2D { x, y },
+            extent: vk::Extent2D { width, height },
+        }
+    }
+}
+
 pub(super) struct ViewportState {
+    pub(super) aside: Aside,
+    /// Whether the next draw covers the picture with a shape, rather than
+    /// drawing the scene.
+    covering: bool,
     viewports: Vec<vk::Viewport>,
     scissors: Scissors,
     dirty: bool,
@@ -17,6 +79,8 @@ pub(super) struct ViewportState {
 impl Default for ViewportState {
     fn default() -> Self {
         Self {
+            aside: Aside::default(),
+            covering: false,
             viewports: Vec::new(),
             scissors: Scissors::Broadcast(vk::Rect2D::default()),
             dirty: true,
@@ -27,6 +91,8 @@ impl Default for ViewportState {
 impl ViewportState {
     pub(super) fn new(area: vk::Rect2D) -> Self {
         Self {
+            aside: Aside::default(),
+            covering: false,
             viewports: vec![vk::Viewport {
                 x: 0.0,
                 y: area.extent.height as f32,
@@ -42,6 +108,24 @@ impl ViewportState {
 
     pub(super) fn count(&self) -> u32 {
         self.viewports.len() as u32
+    }
+
+    /// A draw that covers the picture and reads the scene from another is
+    /// told where by its shape. It keeps its own viewport: only its scissor
+    /// is made smaller, which leaves the part that holds the scene.
+    // FIXME (ACCURACY): one that also finds its way into the scene from its
+    // position in clip space gets that of a full-size picture.
+    pub(super) fn cover(&mut self, covering: bool) {
+        self.dirty |= covering != self.covering;
+        self.covering = covering;
+    }
+
+    fn placed(&self, viewport: &vk::Viewport) -> vk::Viewport {
+        if self.covering {
+            *viewport
+        } else {
+            self.aside.apply(viewport)
+        }
     }
 
     pub(super) fn record(&mut self, device: &ash::Device, command: vk::CommandBuffer) {
@@ -64,10 +148,16 @@ impl ViewportState {
                 self.viewports.len()
             );
         }
+        let viewports: Vec<_> = self
+            .viewports
+            .iter()
+            .map(|viewport| self.placed(viewport))
+            .collect();
+        let scissors: Vec<_> = scissors.iter().map(|rect| self.aside.cut(rect)).collect();
         // SAFETY: recording owned arrays whose counts fit the enabled device limit.
         unsafe {
-            device.cmd_set_viewport(command, 0, &self.viewports);
-            device.cmd_set_scissor(command, 0, scissors);
+            device.cmd_set_viewport(command, 0, &viewports);
+            device.cmd_set_scissor(command, 0, &scissors);
         }
         self.dirty = false;
     }
@@ -168,4 +258,70 @@ pub(super) unsafe extern "C" fn set_scissors(
         _ => Scissors::Array(rectangles.iter().copied().map(scissor).collect()),
     };
     encoder.viewports.dirty = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> vk::Rect2D {
+        vk::Rect2D {
+            offset: vk::Offset2D { x, y },
+            extent: vk::Extent2D { width, height },
+        }
+    }
+
+    #[test]
+    fn a_smaller_picture_has_all_its_parts_smaller() {
+        let aside = Aside {
+            offset: [0.25, -0.25],
+            scale: [1280.0 / 1920.0, 633.0 / 949.0],
+            width: 1920.0,
+            height: 949.0,
+        };
+        assert_eq!(aside.cut(&rect(0, 0, 1920, 949)), rect(0, 0, 1280, 633));
+        assert_eq!(aside.cut(&rect(960, 0, 960, 949)), rect(640, 0, 640, 633));
+        let whole = ViewportState::new(rect(0, 0, 1920, 949)).viewports[0];
+        let drawn = aside.apply(&whole);
+        assert!((drawn.width - 1280.0).abs() < 1e-3 && (drawn.height + 633.0).abs() < 1e-3);
+        assert!((drawn.x - 0.25).abs() < 1e-3 && (drawn.y - 632.75).abs() < 1e-3);
+    }
+
+    #[test]
+    fn what_covers_a_smaller_picture_reads_others_where_it_is_drawn() {
+        let mut state = ViewportState::new(rect(0, 0, 1920, 949));
+        state.aside = Aside {
+            offset: [0.25, -0.25],
+            scale: [0.5, 475.0 / 949.0],
+            width: 1920.0,
+            height: 949.0,
+        };
+        let whole = state.viewports[0];
+        assert_eq!(state.placed(&whole).width, 960.0);
+        state.dirty = false;
+        state.cover(true);
+        assert!(state.dirty);
+        let placed = state.placed(&whole);
+        assert_eq!((placed.x, placed.width), (0.0, 1920.0));
+        assert_eq!(
+            state.aside.cut(&rect(0, 0, 1920, 949)),
+            rect(0, 0, 960, 475)
+        );
+        state.dirty = false;
+        state.cover(true);
+        assert!(!state.dirty);
+    }
+
+    #[test]
+    fn a_full_size_picture_only_moves_its_whole_viewport() {
+        let aside = Aside {
+            offset: [0.25, 0.25],
+            width: 1920.0,
+            height: 949.0,
+            ..Aside::default()
+        };
+        assert_eq!(aside.cut(&rect(3, 4, 5, 6)), rect(3, 4, 5, 6));
+        let part = ViewportState::new(rect(0, 0, 100, 100)).viewports[0];
+        assert_eq!(aside.apply(&part).x, 0.0);
+    }
 }

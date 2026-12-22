@@ -1,6 +1,7 @@
 mod buffer_descriptor;
 mod compute;
 mod compute_descriptor;
+mod covers;
 pub(crate) use compute_descriptor::{
     descriptor_function as compute_descriptor_function,
     new_with_descriptor as new_compute_pipeline_with_descriptor,

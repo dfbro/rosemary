@@ -36,6 +36,14 @@ pub(crate) fn new_encoder(command_buffer: Id, kind: Kind) -> Id {
             pending_depth_stencil_bridges: Vec::new(),
             capture_targets: Vec::new(),
             capture_pass: None,
+            watched_pass: None,
+            watched_bytes: None,
+            scene_pass: false,
+            scene_depth: None,
+            scene_color: std::ptr::null_mut(),
+            scene_bytes: None,
+            fraction_stale: false,
+            fraction_of: [None; 3],
             visibility: None,
             render_variant: None,
             variant_stale: true,
@@ -113,6 +121,9 @@ pub(super) unsafe extern "C" fn end_encoding(receiver: Id, _sel: Sel) {
         }
         encoder.in_render_pass = false;
         visibility::resolve(encoder);
+        if recorded {
+            super::framegen::pass_ended(encoder);
+        }
         let mut bridges = std::mem::take(&mut encoder.pending_depth_stencil_bridges);
         let copies = std::mem::take(&mut encoder.pending_copies);
         if !bridges.is_empty() || !copies.is_empty() {
@@ -959,12 +970,26 @@ impl Encoder {
         let command = self.command();
         let device = &command.gpu.device;
         let vk_command = command.command_buffer;
+        let covering = state.covers_picture && self.viewports.aside.smaller() && {
+            let textures = state.resources.iter().filter(|binding| {
+                binding.stage == metal_translate::ir::Stage::Fragment
+                    && binding.kind == ResourceKind::Texture
+            });
+            crate::framegen::reads_scene(textures.filter_map(|binding| {
+                self.textures[FRAGMENT]
+                    .get(binding.metal_index as usize)
+                    .copied()
+            }))
+        };
+        self.viewports.cover(covering);
         self.viewports.record(device, vk_command);
         if command.gpu.dynamic_render_state && self.render_dynamic != Some(wanted) {
             wanted.record(command.gpu, vk_command, self.render_dynamic.as_ref());
             self.render_dynamic = Some(wanted);
         }
 
+        super::framegen::first_draw(self);
+        super::framegen::before_draw(self);
         // Vertex streams are the buffer indices the vertex descriptor claims;
         // every other bound buffer is a descriptor resource. The buffers were
         // retained when they were bound.
@@ -999,6 +1024,7 @@ impl Encoder {
         }
         gpu::milestone("draw");
         stats::count(Counter::Draws);
+        super::watch::first_draw(self);
         Some((device, vk_command))
     }
 }
