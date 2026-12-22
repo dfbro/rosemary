@@ -1,3 +1,6 @@
-- Full screen runs at full speed again. In 26.1.4.0, a frame Roblox timed with `presentDrawable:afterMinimumDuration:` waited for the screen to let the previous frame go, which in full screen only happens when the next frame arrives, so the game ran at about 10 FPS. The minimum duration now counts from when the previous frame was handed to the window (upstream 86870465, microlift/rosemary#350).
-- The window buttons stay in step with the window on Wayland (upstream 73164d01).
-- The rest is the same as 26.1.4.0.
+- On Rosemary 0.6.1.
+- Optional DLSS support (experimental), off unless a launcher turns it on: DLSS can clean up the picture, or draw the scene with fewer pixels and enlarge it, and add up to three frames between each two. It needs a bridge library built on the player's machine, with files downloaded from NVIDIA; nothing of NVIDIA's is in this build. Ginrose 26.1.5.0 or later has the switches.
+- `ROSEMARY_AUDIO_INPUT` chooses the microphone by name.
+- When no backend can run a program on this CPU, the error says why for each one.
+
+NVIDIA DLSS belongs to NVIDIA. Ginrose is not affiliated with NVIDIA or endorsed by it.
