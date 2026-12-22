@@ -1,6 +1,6 @@
-- On Rosemary 0.6.1.
-- Optional DLSS support (experimental), off unless a launcher turns it on: DLSS can clean up the picture, or draw the scene with fewer pixels and enlarge it, and add up to three frames between each two. It needs a bridge library built on the player's machine, with files downloaded from NVIDIA; nothing of NVIDIA's is in this build. Ginrose 26.1.5.0 or later has the switches.
-- `ROSEMARY_AUDIO_INPUT` chooses the microphone by name.
-- When no backend can run a program on this CPU, the error says why for each one.
+- Fixes the crash in games that show ads: Roblox's ad view sets `allowsLinkPreview`, which Rosemary's WKWebView did not have. The fix is Archie's, from upstream Rosemary.
+- DLSS (experimental), in the modes that draw fewer pixels: outlines around characters are drawn where the characters are, instead of toward a corner of the screen.
+
+Neither has been seen working in a game yet, because we could not make them happen at will. If a game with ads still crashes, or an outline is still out of place, please open an issue with the name of the game: https://github.com/nunreasonable/ginrose/issues
 
 NVIDIA DLSS belongs to NVIDIA. Ginrose is not affiliated with NVIDIA or endorsed by it.
