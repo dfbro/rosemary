@@ -6,10 +6,12 @@
 //! INDEX of the vertex or fragment stage, stored by rows unless `columns`.
 
 use super::state::{FRAGMENT, VERTEX};
-use super::viewport::Aside;
+use super::viewport::{Aside, Drawn};
 use super::{Encoder, SLOTS};
+use crate::pipeline::RenderPipeline;
 use crate::resource::{Buffer, Texture};
 use crate::{framegen, object};
+use metal_translate::ir::ResourceKind;
 use objc::object::Id;
 
 /// A world-to-clip float4x4.
@@ -94,6 +96,7 @@ pub(super) fn pass(
     let depth = &descriptor.depth;
     encoder.scene_depth = None;
     encoder.scene_pass = false;
+    encoder.picture_pass = false;
     encoder.scene_color = std::ptr::null_mut();
     encoder.viewports.aside = Aside::default();
     let written = descriptor.colors.iter().map(|color| (color, color.texture));
@@ -107,11 +110,15 @@ pub(super) fn pass(
         // DLSS was not given the scene, and it is about to be shown.
         finish_scene(encoder, ash::vk::Image::null());
     }
-    framegen::picture_pass(
-        written
-            .map(|(_, texture)| texture)
-            .filter(|&texture| one_sample(texture)),
-    );
+    let pictures = written
+        .map(|(_, texture)| texture)
+        .filter(|&texture| one_sample(texture));
+    framegen::picture_pass(pictures.clone());
+    if SOURCE.is_some() && framegen::reads_scene(pictures) {
+        encoder.picture_pass = true;
+        encoder.fraction_stale = true;
+        encoder.viewports.aside = aside(framegen::picture_offset(width, height), width, height);
+    }
     if SOURCE.is_none()
         || !framegen::requested()
         || depth.texture.is_null()
@@ -131,18 +138,8 @@ pub(super) fn pass(
     }
     encoder.scene_pass = true;
     if image.samples != ash::vk::SampleCountFlags::TYPE_1 {
-        // One-sample passes at this size cover the screen with a triangle to
-        // work on the picture: only what draws the scene is drawn aside.
-        let drawn = framegen::drawn_size(width, height);
-        encoder.viewports.aside = Aside {
-            offset: framegen::scene_offset(),
-            scale: [
-                drawn.0 as f32 / width as f32,
-                drawn.1 as f32 / height as f32,
-            ],
-            width: width as f32,
-            height: height as f32,
-        };
+        encoder.picture_pass = false;
+        encoder.viewports.aside = aside(framegen::scene_offset(), width, height);
         encoder.fraction_stale = encoder.viewports.aside.smaller();
         framegen::scene_pass(
             descriptor
@@ -161,6 +158,51 @@ pub(super) fn pass(
             texture: depth.texture,
             target,
         });
+}
+
+/// Where the scene is drawn on a picture of this size.
+fn aside(offset: [f32; 2], width: u32, height: u32) -> Aside {
+    let drawn = framegen::drawn_size(width, height);
+    Aside {
+        offset,
+        scale: [
+            drawn.0 as f32 / width as f32,
+            drawn.1 as f32 / height as f32,
+        ],
+        width: width as f32,
+        height: height as f32,
+    }
+}
+
+/// Before a draw: where it goes in a pass that has the scene smaller.
+///
+/// Most one-sample passes cover the picture with a triangle to work on it,
+/// but one may also draw things of the scene again with its camera, such as
+/// a mask of what to outline, and those must land where the scene is.
+pub(super) fn place_draw(encoder: &mut Encoder, state: &RenderPipeline) {
+    if !encoder.viewports.aside.smaller() {
+        return encoder.viewports.draws(Drawn::Scene);
+    }
+    let drawn = if encoder.picture_pass {
+        let scene = !state.covers_picture && camera(encoder).is_some_and(framegen::is_camera);
+        if scene { Drawn::Scene } else { Drawn::Whole }
+    } else {
+        let textures = state.resources.iter().filter(|binding| {
+            binding.stage == metal_translate::ir::Stage::Fragment
+                && binding.kind == ResourceKind::Texture
+        });
+        let covers = state.covers_picture
+            && framegen::reads_scene(textures.filter_map(|binding| {
+                encoder.textures[FRAGMENT]
+                    .get(binding.metal_index as usize)
+                    .copied()
+            }));
+        if covers { Drawn::Cover } else { Drawn::Scene }
+    };
+    if drawn == Drawn::Whole {
+        put_back(encoder);
+    }
+    encoder.viewports.draws(drawn);
 }
 
 /// A pass recorded by several encoders draws at full size only.
@@ -208,12 +250,17 @@ fn resolved_scene(descriptor: &super::pass::RenderPassDescriptor, width: u32, he
 /// Read the scene pass's camera at its first draw, when its constants are
 /// bound.
 pub(super) fn first_draw(encoder: &mut Encoder) {
-    let Some(source) = SOURCE.as_ref() else {
-        return;
-    };
     if !std::mem::take(&mut encoder.scene_pass) {
         return;
     }
+    if let Some(camera) = camera(encoder) {
+        framegen::camera_drawn(camera);
+    }
+}
+
+/// The matrix bound where the camera is.
+fn camera(encoder: &Encoder) -> Option<framegen::Matrix> {
+    let source = SOURCE.as_ref()?;
     let binding = encoder.buffers[source.stage][source.index];
     let bytes: Option<Vec<u8>> = if binding.object.is_null() {
         binding
@@ -233,11 +280,7 @@ pub(super) fn first_draw(encoder: &mut Encoder) {
             unsafe { std::slice::from_raw_parts(contents.add(start), MATRIX_BYTES) }.to_vec()
         })
     };
-    if let Some(camera) =
-        bytes.and_then(|bytes| framegen::matrix_from_bytes(&bytes, source.columns))
-    {
-        framegen::camera_drawn(camera);
-    }
+    framegen::matrix_from_bytes(&bytes?, source.columns)
 }
 
 /// The scene pass has ended: clean up the picture it resolved, or copy its
@@ -290,7 +333,7 @@ fn finish_scene(encoder: &mut Encoder, done: ash::vk::Image) {
 /// Before a draw of a scene drawn smaller: give it its own copy of the
 /// constants that say how much of its textures the program draws on.
 pub(super) fn before_draw(encoder: &mut Encoder) {
-    if !std::mem::take(&mut encoder.fraction_stale) {
+    if encoder.viewports.drawn() == Drawn::Whole || !std::mem::take(&mut encoder.fraction_stale) {
         return;
     }
     let Some(fraction) = FRACTION.as_ref() else {
@@ -337,6 +380,22 @@ pub(super) fn before_draw(encoder: &mut Encoder) {
     }
 }
 
+/// A draw at full size is about to read the program's own constants.
+fn put_back(encoder: &mut Encoder) {
+    let Some(fraction) = FRACTION.as_ref() else {
+        return;
+    };
+    for stage in [VERTEX, FRAGMENT] {
+        if let Some(own) = encoder.fraction_of[stage].take() {
+            encoder
+                .dirty
+                .insert(super::Table::Buffers, stage, fraction.index);
+            encoder.buffers[stage][fraction.index] = own;
+            encoder.fraction_stale = true;
+        }
+    }
+}
+
 /// The program is about to change what is bound at `index`: what it bound
 /// itself is put back, and copied again before the next draw.
 pub(super) fn rebinding(encoder: &mut Encoder, stage: usize, index: u64) {
@@ -370,6 +429,16 @@ mod tests {
         assert_eq!((fraction.index, fraction.offset), (0, 808));
         for wrong in ["808", "99:0", "0:4092", "vertex:0"] {
             assert!(parse_fraction(wrong).is_none(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_half_size_picture_has_the_scene_in_the_same_share_of_it() {
+        for (width, height) in [(1920, 949), (960, 474)] {
+            let aside = aside([0.0; 2], width, height);
+            assert_eq!((aside.width, aside.height), (width as f32, height as f32));
+            let drawn = framegen::drawn_size(width, height);
+            assert_eq!(aside.scale[0] * width as f32, drawn.0 as f32);
         }
     }
 

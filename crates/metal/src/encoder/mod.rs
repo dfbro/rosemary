@@ -395,6 +395,9 @@ pub(crate) struct Encoder {
     /// where its depth goes, and the last `-setBytes:` copy where that
     /// camera is.
     scene_pass: bool,
+    /// Whether this pass works on a picture that holds the scene drawn
+    /// smaller, where only what its camera draws is part of the scene.
+    picture_pass: bool,
     scene_depth: Option<framegen::SceneDepth>,
     /// The texture this pass resolves the scene into, or null.
     scene_color: Id,

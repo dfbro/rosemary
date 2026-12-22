@@ -466,6 +466,11 @@ pub(crate) fn camera_drawn(view_projection: Matrix) {
     }
 }
 
+/// Whether the scene was last drawn with this matrix.
+pub(crate) fn is_camera(matrix: Matrix) -> bool {
+    *CAMERA.lock().unwrap_or_else(|error| error.into_inner()) == Some(matrix)
+}
+
 /// Scenes waiting for their drawable to be shown, oldest first.
 static WAITING: Mutex<Vec<(usize, Scene)>> = Mutex::new(Vec::new());
 
@@ -514,6 +519,20 @@ pub(crate) fn scene_offset() -> [f32; 2] {
     } else {
         [0.0; 2]
     }
+}
+
+/// [`scene_offset`] on a picture of this size, which may be a half of it.
+pub(crate) fn picture_offset(width: u32, height: u32) -> [f32; 2] {
+    let shown = TARGET
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .map_or((width, height), |target| (target.width, target.height));
+    let [right, down] = scene_offset();
+    [
+        right * width as f32 / shown.0 as f32,
+        down * height as f32 / shown.1 as f32,
+    ]
 }
 
 /// A pass at the presented size has resolved its samples into `color`: clean
@@ -1061,6 +1080,22 @@ fn before_present_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_scenes_own_camera_is_its_camera() {
+        // Looks down the negative z axis, 0.5 to infinity.
+        let scene = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.5],
+            [0.0, 0.0, -1.0, 0.0],
+        ];
+        camera_drawn(scene);
+        assert!(is_camera(scene));
+        let mut other = scene;
+        other[0][3] = 0.25;
+        assert!(!is_camera(other));
+    }
 
     #[test]
     fn modes_are_known_by_name() {

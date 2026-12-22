@@ -39,6 +39,7 @@ pub(crate) fn new_encoder(command_buffer: Id, kind: Kind) -> Id {
             watched_pass: None,
             watched_bytes: None,
             scene_pass: false,
+            picture_pass: false,
             scene_depth: None,
             scene_color: std::ptr::null_mut(),
             scene_bytes: None,
@@ -970,18 +971,7 @@ impl Encoder {
         let command = self.command();
         let device = &command.gpu.device;
         let vk_command = command.command_buffer;
-        let covering = state.covers_picture && self.viewports.aside.smaller() && {
-            let textures = state.resources.iter().filter(|binding| {
-                binding.stage == metal_translate::ir::Stage::Fragment
-                    && binding.kind == ResourceKind::Texture
-            });
-            crate::framegen::reads_scene(textures.filter_map(|binding| {
-                self.textures[FRAGMENT]
-                    .get(binding.metal_index as usize)
-                    .copied()
-            }))
-        };
-        self.viewports.cover(covering);
+        super::framegen::place_draw(self, state);
         self.viewports.record(device, vk_command);
         if command.gpu.dynamic_render_state && self.render_dynamic != Some(wanted) {
             wanted.record(command.gpu, vk_command, self.render_dynamic.as_ref());

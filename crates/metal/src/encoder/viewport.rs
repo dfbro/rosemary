@@ -66,11 +66,25 @@ impl Aside {
     }
 }
 
+/// What the next draw of a pass with an [`Aside`] is.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Drawn {
+    /// Part of the scene: drawn aside.
+    #[default]
+    Scene,
+    /// A shape that covers the picture and reads the scene from another. It
+    /// is told where by its shape, so it keeps its own viewport: only its
+    /// scissor is made smaller, which leaves the part that holds the scene.
+    // FIXME (ACCURACY): one that also finds its way into the scene from its
+    // position in clip space gets that of a full-size picture.
+    Cover,
+    /// Neither: as the program placed it.
+    Whole,
+}
+
 pub(super) struct ViewportState {
     pub(super) aside: Aside,
-    /// Whether the next draw covers the picture with a shape, rather than
-    /// drawing the scene.
-    covering: bool,
+    drawn: Drawn,
     viewports: Vec<vk::Viewport>,
     scissors: Scissors,
     dirty: bool,
@@ -80,7 +94,7 @@ impl Default for ViewportState {
     fn default() -> Self {
         Self {
             aside: Aside::default(),
-            covering: false,
+            drawn: Drawn::default(),
             viewports: Vec::new(),
             scissors: Scissors::Broadcast(vk::Rect2D::default()),
             dirty: true,
@@ -92,7 +106,7 @@ impl ViewportState {
     pub(super) fn new(area: vk::Rect2D) -> Self {
         Self {
             aside: Aside::default(),
-            covering: false,
+            drawn: Drawn::default(),
             viewports: vec![vk::Viewport {
                 x: 0.0,
                 y: area.extent.height as f32,
@@ -110,21 +124,26 @@ impl ViewportState {
         self.viewports.len() as u32
     }
 
-    /// A draw that covers the picture and reads the scene from another is
-    /// told where by its shape. It keeps its own viewport: only its scissor
-    /// is made smaller, which leaves the part that holds the scene.
-    // FIXME (ACCURACY): one that also finds its way into the scene from its
-    // position in clip space gets that of a full-size picture.
-    pub(super) fn cover(&mut self, covering: bool) {
-        self.dirty |= covering != self.covering;
-        self.covering = covering;
+    pub(super) fn drawn(&self) -> Drawn {
+        self.drawn
+    }
+
+    pub(super) fn draws(&mut self, drawn: Drawn) {
+        self.dirty |= drawn != self.drawn;
+        self.drawn = drawn;
     }
 
     fn placed(&self, viewport: &vk::Viewport) -> vk::Viewport {
-        if self.covering {
-            *viewport
-        } else {
-            self.aside.apply(viewport)
+        match self.drawn {
+            Drawn::Scene => self.aside.apply(viewport),
+            Drawn::Cover | Drawn::Whole => *viewport,
+        }
+    }
+
+    fn cut(&self, rect: &vk::Rect2D) -> vk::Rect2D {
+        match self.drawn {
+            Drawn::Scene | Drawn::Cover => self.aside.cut(rect),
+            Drawn::Whole => *rect,
         }
     }
 
@@ -153,7 +172,7 @@ impl ViewportState {
             .iter()
             .map(|viewport| self.placed(viewport))
             .collect();
-        let scissors: Vec<_> = scissors.iter().map(|rect| self.aside.cut(rect)).collect();
+        let scissors: Vec<_> = scissors.iter().map(|rect| self.cut(rect)).collect();
         // SAFETY: recording owned arrays whose counts fit the enabled device limit.
         unsafe {
             device.cmd_set_viewport(command, 0, &viewports);
@@ -299,17 +318,18 @@ mod tests {
         let whole = state.viewports[0];
         assert_eq!(state.placed(&whole).width, 960.0);
         state.dirty = false;
-        state.cover(true);
+        state.draws(Drawn::Cover);
         assert!(state.dirty);
         let placed = state.placed(&whole);
         assert_eq!((placed.x, placed.width), (0.0, 1920.0));
-        assert_eq!(
-            state.aside.cut(&rect(0, 0, 1920, 949)),
-            rect(0, 0, 960, 475)
-        );
+        assert_eq!(state.cut(&rect(0, 0, 1920, 949)), rect(0, 0, 960, 475));
         state.dirty = false;
-        state.cover(true);
+        state.draws(Drawn::Cover);
         assert!(!state.dirty);
+        state.draws(Drawn::Whole);
+        assert!(state.dirty);
+        assert_eq!(state.placed(&whole).width, 1920.0);
+        assert_eq!(state.cut(&rect(0, 0, 1920, 949)), rect(0, 0, 1920, 949));
     }
 
     #[test]
