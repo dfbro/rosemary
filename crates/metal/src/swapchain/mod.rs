@@ -1,4 +1,6 @@
 mod corners;
+mod frame_stats;
+mod overlay;
 mod present;
 mod scene;
 use scene::{SceneBlender, SceneLayer, ScenePlacement, ScenePrepared, SceneRollbackLayer};
@@ -823,6 +825,21 @@ struct Frame {
     backing: Option<Arc<BackingImageLease>>,
     /// Retained scene source images referenced by the GPU command buffer.
     scene_reads: Vec<Arc<BackingImageLease>>,
+    /// Each overlay picture as this slot last copied it. Per slot, so a new
+    /// picture replaces a buffer only once this slot's fence has passed,
+    /// with no wait for the frames other slots have in flight.
+    overlays: [Option<UploadedOverlay>; overlay::SLOTS.len()],
+}
+
+/// An overlay picture in a buffer the frames copy from, and what it was made
+/// from so a new picture or a format change replaces it.
+struct UploadedOverlay {
+    generation: u64,
+    format: vk::Format,
+    width: u32,
+    /// The picture's visible pixels, `(row, first column, length)`.
+    runs: Vec<(u32, u32, u32)>,
+    buffer: gpu::GpuBuffer,
 }
 
 struct PresentFence {
@@ -4956,6 +4973,7 @@ impl Swapchain {
                 source: None,
                 backing: None,
                 scene_reads: Vec::new(),
+                overlays: [const { None }; overlay::SLOTS.len()],
             });
         }
         drop(wsi);
@@ -5407,6 +5425,119 @@ impl Swapchain {
     /// Presentation fences cover the presentation engine's access to the
     /// image and wait semaphore. On an older device, only making the queue
     /// idle supplies that guarantee.
+    /// Copy overlay picture `overlay`, if one is asked for, onto `target`,
+    /// which holds frame slot `slot`'s finished frame in
+    /// `TRANSFER_DST_OPTIMAL`. The slot's fence has been waited for.
+    fn record_overlay(
+        &mut self,
+        slot: usize,
+        overlay: usize,
+        command_buffer: vk::CommandBuffer,
+        target: vk::Image,
+    ) {
+        let Some(shown) = overlay::current(overlay) else {
+            return;
+        };
+        let badge = &shown.badge;
+        let Some((x, y)) = overlay::origin(
+            overlay::position(overlay),
+            self.extent,
+            badge.width,
+            badge.height,
+            shown.shown,
+        ) else {
+            return;
+        };
+        let held = &mut self.frames[slot].overlays[overlay];
+        let stale = held.as_ref().is_none_or(|uploaded| {
+            uploaded.generation != badge.generation || uploaded.format != self.format
+        });
+        if stale {
+            if let Some(old) = held.take() {
+                // Only this slot's earlier frame read it, and it has finished.
+                self.gpu.destroy_buffer(old.buffer);
+            }
+            let Some(texels) = overlay::texels(badge, self.format) else {
+                return;
+            };
+            let buffer = match self.gpu.create_staging_buffer(texels.len() as u64) {
+                Ok(buffer) => buffer,
+                Err(reason) => {
+                    gpu::trace_once(format!("overlay picture not uploaded: {reason}"));
+                    return;
+                }
+            };
+            // SAFETY: a fresh host-visible mapping at least this long, which no
+            // submission reads yet.
+            unsafe {
+                std::ptr::copy_nonoverlapping(texels.as_ptr(), buffer.contents, texels.len())
+            };
+            *held = Some(UploadedOverlay {
+                generation: badge.generation,
+                format: self.format,
+                width: badge.width,
+                runs: overlay::runs(badge),
+                buffer,
+            });
+        }
+        let Some(uploaded) = &self.frames[slot].overlays[overlay] else {
+            return;
+        };
+        // While it slides, the rows outside the window are left out.
+        let regions: Vec<_> = uploaded
+            .runs
+            .iter()
+            .filter_map(|&(row, column, length)| {
+                let into = y + row as i32;
+                (0..self.extent.height as i32).contains(&into).then(|| {
+                    let texel = u64::from(row * uploaded.width + column);
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(texel * overlay::TEXEL_BYTES as u64)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_offset(vk::Offset3D {
+                            x: x + column as i32,
+                            y: into,
+                            z: 0,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: length,
+                            height: 1,
+                            depth: 1,
+                        })
+                })
+            })
+            .collect();
+        if regions.is_empty() {
+            return;
+        }
+        let device = &self.gpu.device;
+        // SAFETY: recording into this frame's command buffer, after the frame's
+        // own copy into `target`, which the barrier orders this one behind.
+        unsafe {
+            barrier(
+                device,
+                command_buffer,
+                target,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::TRANSFER_WRITE,
+            );
+            device.cmd_copy_buffer_to_image(
+                command_buffer,
+                uploaded.buffer.buffer,
+                target,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &regions,
+            );
+        }
+    }
+
     fn idle(&mut self) {
         // At least one present omitted its maintenance1 fence because an old
         // fence was still pending. Even if that *old* fence signals later, it
@@ -5842,6 +5973,9 @@ impl Swapchain {
                     }
                 }
             }
+            for overlay in 0..overlay::SLOTS.len() {
+                self.record_overlay(slot, overlay, command_buffer, target);
+            }
             transition_to_present(device, command_buffer, target);
             device
                 .end_command_buffer(command_buffer)
@@ -5891,6 +6025,9 @@ impl Swapchain {
         });
         if present_fence.is_some() && present_fence_will_signal(&result, *GAMESCOPE_WSI) {
             self.presented[index as usize].pending = true;
+        }
+        if result.is_ok() {
+            frame_stats::presented();
         }
         match result {
             Ok(suboptimal) => {
@@ -6057,6 +6194,12 @@ fn acquire_image(
 impl Drop for Swapchain {
     fn drop(&mut self) {
         self.idle();
+        for frame in &mut self.frames {
+            for overlay in frame.overlays.iter_mut().filter_map(Option::take) {
+                // Nothing reads it after the wait above.
+                self.gpu.destroy_buffer(overlay.buffer);
+            }
+        }
         // If both queue submissions failed, the WSI acquire may still be
         // scheduling its semaphore signal. The separate acquire fence proves
         // completion of that signal; queue idle alone does not.
