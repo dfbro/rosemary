@@ -546,36 +546,9 @@ pub(crate) fn submit_timed(drawable: Id, timing: Timing) -> bool {
 }
 
 /// How much longer a timed drawable stays off the screen.
-fn held_back(described: &Drawable) -> Option<PresentAttempt> {
-    let timing = described
-        .presentation
-        .lock()
-        .expect("drawable presentation")
-        .timing?;
-    let due = match timing {
-        Timing::At(time) => time,
-        // From the previous frame's hand-over, not from the window letting it
-        // go: a direct presentation keeps its drawable until a newer one
-        // replaces it, which would hold every frame until an idle snapshot.
-        Timing::AfterMinimumDuration(duration) => {
-            let layer = described.layer as usize;
-            // A layer which has never shown a frame has nothing to wait for.
-            let shown = SHOWN
-                .lock()
-                .expect("shown frames")
-                .iter()
-                .find(|&&(shown, _)| shown == layer)
-                .map(|&(_, time)| time)?;
-            shown + duration
-        }
-    };
-    // A time already past, or NaN, is due now.
-    let remaining = due - darwin::mach::media_time();
-    (remaining > 0.0).then(|| {
-        PresentAttempt::Scheduled(
-            std::time::Duration::try_from_secs_f64(remaining).unwrap_or(std::time::Duration::MAX),
-        )
-    })
+/// Bypassed so timed draws present immediately without stalling the worker.
+fn held_back(_described: &Drawable) -> Option<PresentAttempt> {
+    None
 }
 
 /// Whether a drawable is submitted and not yet back in its ring.
