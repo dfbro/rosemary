@@ -93,6 +93,9 @@ exports::exports! {
         "CFStringCompareWithOptions" => api::CFStringCompareWithOptions,
         "CFStringFindWithOptions" => api::CFStringFindWithOptions,
         "CFStringFind" => api::CFStringFind,
+        "CFStringFindWithOptionsAndLocale" => api::CFStringFindWithOptionsAndLocale,
+        "CFStringGetRangeOfComposedCharactersAtIndex"
+            => api::CFStringGetRangeOfComposedCharactersAtIndex,
         "CFStringCreateArrayBySeparatingStrings" => api::CFStringCreateArrayBySeparatingStrings,
         "CFArrayGetValues" => api::CFArrayGetValues,
         "CFDictionaryReplaceValue" => api::CFDictionaryReplaceValue,
@@ -276,6 +279,24 @@ exports::exports! {
 
 /// `kCFAllocatorUseContext`.
 const ALLOCATOR_USE_CONTEXT: u64 = 0x03ab;
+
+/// The symbols this crate answers for that macOS exports from frameworks of
+/// their own: DiskArbitration, CoreServices' FSEvents and SystemConfiguration.
+pub fn foreign_symbols() -> Vec<String> {
+    let mut recording = exports::Recording::default();
+    diskarbitration::provide(&mut recording);
+    fsevents::provide(&mut recording);
+    sysconfig::provide(&mut recording);
+    let data = diskarbitration::data_symbols()
+        .into_iter()
+        .chain(sysconfig::data_symbols());
+    recording
+        .symbols()
+        .into_iter()
+        .map(String::from)
+        .chain(data.map(|(name, _)| name))
+        .collect()
+}
 
 /// The symbols that are **data**, as `(Mach-O name, address)`.
 ///

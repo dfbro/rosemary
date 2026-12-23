@@ -13,7 +13,7 @@ use microlift::arch::x86_64::context::RegisterContext;
 use microlift::core::exit::MemorySegment;
 use microlift::core::optimize::{Optimization, Optimizations};
 use microlift::core::specialize::Specialization;
-use microlift::core::{AddressMode, Atomic128Mode, LifterConfig, MovedRange, VmResumptionPoints};
+use microlift::core::{AddressMode, Atomic128Mode, LifterConfig, VmResumptionPoints};
 
 use crate::abi::{AbiError, Classification};
 
@@ -830,14 +830,18 @@ pub fn lifter_config_base() -> LifterConfig {
         side_stack: crate::jit::side_stack(),
         // Or give each entry a function of its own. See [`crate::jit::direct_entries`].
         direct_entries: crate::jit::direct_entries(),
+        // A guest may handle the `SIGSEGV` of a load. See [`crate::recover`].
+        fault_states: crate::jit::fault_states(),
         // A guest may handle the `SIGFPE` of a divide error. See [`crate::siginfo::trap`].
-        optimizations: Optimizations::all()
-            .without(Optimization::UnsafeImpreciseDivisionExceptions),
-        moved_range: darwin::commpage::MOVED_TO.map(|host| MovedRange {
-            guest: darwin::commpage::COMM_PAGE64_BASE_ADDRESS,
-            len: darwin::commpage::COMM_PAGE64_AREA_LENGTH as u64,
-            host,
-        }),
+        // Host code keeps its own floating-point modes unless asked otherwise.
+        optimizations: crate::jit::skipped_fp_resets().iter().fold(
+            Optimizations::all()
+                .without(Optimization::UnsafeImpreciseDivisionExceptions)
+                .without(Optimization::UnsafeSkipMxcsrReset)
+                .without(Optimization::UnsafeSkipAfpReset),
+            |optimizations, &skipped| optimizations.with(skipped),
+        ),
+        fp_environment: crate::jit::fp_environment(),
         // `exit_trampoline_address` is left at its default `None`, and that
         // is a decision rather than an omission.
         ..LifterConfig::default()

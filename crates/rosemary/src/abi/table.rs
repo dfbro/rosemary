@@ -349,6 +349,10 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
         vec![structure(&[I64; 2]), S(P), S(P), S(U64)],
     );
     add(
+        &["CFStringGetRangeOfComposedCharactersAtIndex"],
+        vec![structure(&[I64; 2]), S(P), S(I64)],
+    );
+    add(
         &["CFAbsoluteTimeGetGregorianDate"],
         vec![date(), S(F64), S(P)],
     );
@@ -934,6 +938,17 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `Boolean CFStringFindWithOptions(CFStringRef, CFStringRef, CFRange,
     // CFStringCompareFlags, CFRange *)`, with the range flattened.
     sig!("CFStringFindWithOptions", BOOL, P, P, I64, I64, U64, P),
+    sig!(
+        "CFStringFindWithOptionsAndLocale",
+        BOOL,
+        P,
+        P,
+        I64,
+        I64,
+        U64,
+        P,
+        P
+    ),
     sig!("CFStringCreateArrayBySeparatingStrings", P, P, P, P),
     // `void CFArrayGetValues(CFArrayRef, CFRange, const void **)`, flattened.
     sig!("CFArrayGetValues", V, P, I64, I64, P),
@@ -5057,6 +5072,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("PMRelease", I32, P),
     sig!("PMSessionDefaultPageFormat", I32, P, P),
     vsig!("CFStringCreateWithFormat", P, P, P, P),
+    // Steam Overlay API
+    sig!("ValveHookScreenshots", V, P, BOOL),
 ];
 
 /// The commonest refusal by far, and the least interesting: a symbol that is a
@@ -5349,6 +5366,7 @@ mod tests {
             "CFStringGetBytes",
             "CFStringCompareWithOptions",
             "CFStringFindWithOptions",
+            "CFStringFindWithOptionsAndLocale",
             "CFArrayGetValues",
             "CFStringCreateWithSubstring",
             "CFStringGetCharacters",

@@ -7,7 +7,9 @@ use microlift::MicroliftError;
 use microlift::arch::x86_64::pin;
 use microlift::backend::CraneliftBackend;
 use microlift::core::callret::CallRetConfig;
+use microlift::core::fpenv::FpEnvironment;
 use microlift::core::hostframe::HostFrameConfig;
+use microlift::core::optimize::Optimization;
 use microlift::core::pin::{PinnedAbi, PinnedReg};
 use microlift::core::sidestack::SideStackConfig;
 use microlift::core::split::SplitConfig;
@@ -52,6 +54,10 @@ pub const VERIFY_ENV: &str = "ROSEMARY_JIT_VERIFY";
 pub const DEAD_FLAGS_ENV: &str = "ROSEMARY_DEAD_FLAGS";
 /// Whether guest memory accesses are fenced to keep x86 store order. See [`total_store_order`].
 pub const TSO_ENV: &str = "ROSEMARY_TSO";
+/// Who provides `MXCSR` for guest SSE. See [`fp_environment`].
+pub const FP_ENVIRONMENT_ENV: &str = "ROSEMARY_FP_ENVIRONMENT";
+/// Which guest floating-point modes host code is left with. See [`skipped_fp_resets`].
+pub const SKIP_FP_RESET_ENV: &str = "ROSEMARY_UNSAFE_SKIP_FP_RESET";
 /// Turns [`block_linking`] off. Named for what setting it does, since the
 /// feature itself is on by default.
 pub const NO_BLOCK_LINK_ENV: &str = "ROSEMARY_NO_BLOCK_LINK";
@@ -73,6 +79,8 @@ pub const LINK_PUBLISH_ENV: &str = "ROSEMARY_LINK_PUBLISH";
 pub const HOST_FRAMES_ENV: &str = "ROSEMARY_HOST_FRAMES";
 /// Turns [`side_stack`] **on**. Off by default while it is being measured.
 pub const SIDE_STACK_ENV: &str = "ROSEMARY_SIDE_STACK";
+/// Turns [`fault_states`] off.
+pub const NO_FAULT_STATES_ENV: &str = "ROSEMARY_NO_FAULT_STATES";
 /// `0` turns [`direct_entries`] off.
 pub const DIRECT_ENTRIES_ENV: &str = "ROSEMARY_DIRECT_ENTRIES";
 /// How many instructions an entry's function may share with the region's others.
@@ -176,6 +184,7 @@ impl OptLevel {
         builder
             .set("is_pic", "true")
             .expect("cranelift accepts its own is_pic values");
+        fp_environment().configure(&mut builder);
         settings::Flags::new(builder)
     }
 
@@ -446,6 +455,74 @@ fn guest_needs_total_store_order() -> bool {
     *ON
 }
 
+/// Who provides the guest's rounding and flush modes and exception flags for SSE:
+/// the host's own `FPCR` and `FPSR` where it has them.
+///
+/// Only guest regions are lifted and compiled for it. Host code the JIT makes, such
+/// as a host->guest thunk, runs in the host's environment.
+pub fn fp_environment() -> FpEnvironment {
+    #[dynamic(lazy)]
+    static ENVIRONMENT: FpEnvironment = {
+        let asked = std::env::var(FP_ENVIRONMENT_ENV).ok();
+        choose_fp_environment(asked.as_deref(), FpEnvironment::host())
+    };
+    *ENVIRONMENT
+}
+
+/// The environment `asked` names, on a host whose best is `host`.
+fn choose_fp_environment(asked: Option<&str>, host: FpEnvironment) -> FpEnvironment {
+    let native = match host.is_native() {
+        true => FpEnvironment::Native { afp: false },
+        false => FpEnvironment::Emulated,
+    };
+    let Some(asked) = asked else {
+        return native;
+    };
+    match asked.trim().to_ascii_lowercase().as_str() {
+        "emulated" => FpEnvironment::Emulated,
+        "native" if host.is_native() => native,
+        "afp" if host.uses_afp() => host,
+        "native" | "afp" => {
+            eprintln!(
+                "rosemary: {FP_ENVIRONMENT_ENV}={asked:?} needs a CPU feature this host lacks"
+            );
+            native
+        }
+        _ => {
+            eprintln!(
+                "rosemary: {FP_ENVIRONMENT_ENV}={asked:?} is not `emulated`, `native` or `afp`"
+            );
+            native
+        }
+    }
+}
+
+/// The resets of the host's floating-point modes this run leaves out, which lets the
+/// guest's modes change what host code computes.
+pub fn skipped_fp_resets() -> &'static [Optimization] {
+    #[dynamic(lazy)]
+    static SKIPPED: Vec<Optimization> = std::env::var(SKIP_FP_RESET_ENV)
+        .map(|asked| parse_skipped_fp_resets(&asked))
+        .unwrap_or_default();
+    &SKIPPED
+}
+
+fn parse_skipped_fp_resets(asked: &str) -> Vec<Optimization> {
+    let mut skipped = Vec::new();
+    for name in asked
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        match name.to_ascii_lowercase().as_str() {
+            "mxcsr" => skipped.push(Optimization::UnsafeSkipMxcsrReset),
+            "afp" => skipped.push(Optimization::UnsafeSkipAfpReset),
+            _ => eprintln!("rosemary: {SKIP_FP_RESET_ENV}: {name:?} is not `mxcsr` or `afp`"),
+        }
+    }
+    skipped
+}
+
 /// Whether microlift is asked to skip the IR for flag writes nothing reads.
 pub fn eliminate_dead_flags() -> bool {
     #[dynamic]
@@ -583,6 +660,14 @@ pub fn side_stack() -> Option<SideStackConfig> {
         && switch(SIDE_STACK_ENV, false))
     .then(|| SideStackConfig::new(SIDE_STACK_PAIRS).counting_returns(crate::stats::enabled()));
     *CONFIG
+}
+
+/// Record where the guest's registers are at every instruction that can fault, so a fault
+/// in translated code can reach the guest's own handler. See [`crate::recover`].
+pub fn fault_states() -> bool {
+    #[dynamic]
+    static ON: bool = !switch(NO_FAULT_STATES_ENV, false);
+    *ON
 }
 
 /// Compile a region as one function per entry, so a link to an address runs only the
@@ -864,7 +949,8 @@ fn boolean_env(name: &str, unset: bool, on_bad_value: &str) -> bool {
 pub fn knobs() -> String {
     format!(
         "opt={} verify={} tso={} dead_flags={} block_link={} inline_probes={} cells={} \
-         call_return={:?} publish={:?} host_frames={:?} side_stack={:?} direct_entries={:?} pinned={:?} regalloc={}",
+         call_return={:?} publish={:?} host_frames={:?} side_stack={:?} direct_entries={:?} pinned={:?} regalloc={} \
+         fp_environment={:?} skipped_fp_resets={:?}",
         opt_level().as_str(),
         verify(),
         total_store_order(),
@@ -879,6 +965,8 @@ pub fn knobs() -> String {
         direct_entries(),
         pinned_link_abi(),
         opt_level().regalloc().unwrap_or("default"),
+        fp_environment(),
+        skipped_fp_resets(),
     )
 }
 
@@ -941,7 +1029,8 @@ pub fn region_compiler(
         return Ok(compiler);
     }
     let _errno = crate::thread::Errno::now();
-    let isa = CraneliftBackend::native_isa(level.region_flags(), isa_settings())?;
+    let settings = [isa_settings(), fp_environment().isa_settings()].concat();
+    let isa = CraneliftBackend::native_isa(level.region_flags(), &settings)?;
     let _ = cell.set(JitCompiler::new(isa)?);
     Ok(cell.get().expect("just set"))
 }
@@ -953,14 +1042,12 @@ pub fn region_isa(
     Ok(region_compiler(tier)?.isa())
 }
 
-/// Every ISA setting the JIT's ISA resolved to, host CPU detection included.
+/// Every ISA setting the regions' ISA resolved to, host CPU detection included.
 ///
 /// An image compiled offline starts from the bare host triple, which knows no CPU
 /// features; naming each setting makes its ISA the one the JIT compiles for.
 pub fn resolved_isa_settings() -> microlift::Result<Vec<(&'static str, String)>> {
-    let backend = backend()?;
-    Ok(backend
-        .isa()
+    Ok(region_isa(crate::cache::Tier::Final)?
         .isa_flags()
         .iter()
         .map(|value| (value.name, value.value_string()))
@@ -985,6 +1072,25 @@ pub fn frontend_config() -> microlift::Result<TargetFrontendConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_is_never_given_an_environment_it_lacks() {
+        use FpEnvironment::{Emulated, Native};
+        let (native, afp) = (Native { afp: false }, Native { afp: true });
+        for asked in [
+            None,
+            Some("emulated"),
+            Some("native"),
+            Some("afp"),
+            Some("x87"),
+        ] {
+            assert_eq!(choose_fp_environment(asked, Emulated), Emulated);
+            assert_ne!(choose_fp_environment(asked, native), afp);
+        }
+        assert_eq!(choose_fp_environment(Some("AFP"), afp), afp);
+        assert_eq!(choose_fp_environment(Some("native"), afp), native);
+        assert_eq!(choose_fp_environment(Some("emulated"), afp), Emulated);
+    }
 
     #[test]
     fn default_xmm_bank_fits_alongside_integer_state() {

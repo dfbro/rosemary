@@ -865,6 +865,16 @@ pub fn observe(darwin: i32, on: bool) -> Result<(), c_int> {
     Ok(())
 }
 
+/// Whether [`deliver`] interrupts recompiled code, which runs in floating-point modes
+/// that are not the host's.
+static GUEST_FP_MODES: AtomicBool = AtomicBool::new(false);
+
+/// Have every handler start in the host's default floating-point modes. A native guest's
+/// handler inherits the interrupted code's instead, as on Darwin.
+pub fn enter_handlers_in_default_fp_modes() {
+    GUEST_FP_MODES.store(true, Ordering::Release);
+}
+
 type Handler1 = extern "C" fn(c_int);
 type Handler3 = extern "C" fn(c_int, *mut Siginfo, *mut Ucontext);
 
@@ -872,24 +882,26 @@ type Handler3 = extern "C" fn(c_int, *mut Siginfo, *mut Ucontext);
 /// the signal: a store to a page the code cache write-protected. Zero when unset.
 static FAULT_FILTER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Have [`deliver`] ask `filter` about every `SIGSEGV` and `SIGBUS` first, and
-/// return without delivering when it answers true. `filter` must be
-/// async-signal-safe.
-pub fn set_fault_filter(filter: fn(c_int, *mut libc::siginfo_t) -> bool) {
+/// Have [`deliver`] ask `filter` about every `SIGSEGV` and `SIGBUS` first, with
+/// the kernel's `siginfo_t` and context, and return without delivering when it
+/// answers true. `filter` must be async-signal-safe.
+pub fn set_fault_filter(filter: FaultFilter) {
     FAULT_FILTER.store(filter as usize, Ordering::Release);
 }
 
-fn filtered(host: c_int, info: *mut libc::siginfo_t) -> bool {
+/// See [`set_fault_filter`].
+pub type FaultFilter = fn(c_int, *mut libc::siginfo_t, *mut c_void) -> bool;
+
+fn filtered(host: c_int, info: *mut libc::siginfo_t, context: *mut c_void) -> bool {
     if host != libc::SIGSEGV && host != libc::SIGBUS {
         return false;
     }
-    type Filter = fn(c_int, *mut libc::siginfo_t) -> bool;
     match FAULT_FILTER.load(Ordering::Acquire) {
         0 => false,
         f => {
-            // SAFETY: only ever stored from a `Filter` by `set_fault_filter`.
-            let filter: Filter = unsafe { core::mem::transmute::<usize, Filter>(f) };
-            filter(host, info)
+            // SAFETY: only ever stored from a `FaultFilter` by `set_fault_filter`.
+            let filter: FaultFilter = unsafe { core::mem::transmute::<usize, FaultFilter>(f) };
+            filter(host, info, context)
         }
     }
 }
@@ -898,7 +910,10 @@ fn filtered(host: c_int, info: *mut libc::siginfo_t) -> bool {
 /// an `SA_SIGINFO` handler both structures, rebuilt in Darwin's numbering and
 /// layout. Async-signal-safe: no allocation, no locks.
 extern "C" fn deliver(host: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
-    if filtered(host, info) {
+    if GUEST_FP_MODES.load(Ordering::Relaxed) {
+        starnix::fp::enter_default_modes();
+    }
+    if filtered(host, info, context) {
         return;
     }
     let Some(darwin) = signal_from_host(host) else {
@@ -1152,6 +1167,20 @@ pub unsafe fn signal(darwin_signum: i32, handler: u64) -> u64 {
 pub unsafe fn fault_address(info: &libc::siginfo_t) -> u64 {
     // SAFETY: the caller's guarantee.
     unsafe { starnix::signal::info(info) }.addr as u64
+}
+
+/// The signal and code an x86-64 Darwin process receives for a memory fault the
+/// host raised as `host` with `code`.
+///
+/// xnu raises `SIGSEGV` for an access to an address with nothing mapped and
+/// `SIGBUS` for every other bad access.
+pub fn memory_fault(host: c_int, code: Code) -> Option<(i32, Code)> {
+    use starnix::signal::MemoryFault;
+    Some(match starnix::signal::memory_fault(host, code)? {
+        MemoryFault::Unmapped => (signum::SIGSEGV, Code::Unmapped),
+        MemoryFault::Refused => (signum::SIGBUS, Code::NoSuchAddress),
+        MemoryFault::Misaligned => (signum::SIGBUS, Code::Misaligned),
+    })
 }
 
 /// The program counter the kernel interrupted, or `None` where it cannot be

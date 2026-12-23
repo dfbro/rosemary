@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 mod cocoa;
 pub mod compositor;
 pub mod desktop;
+mod glx;
 #[cfg(any(test, feature = "test-support"))]
 pub mod isolated;
 pub mod keycodes;
@@ -247,8 +248,9 @@ struct Api {
     SDL_GetGamepads: Option<unsafe extern "C" fn(*mut c_int) -> *mut JoystickId>,
     SDL_OpenGamepad: Option<unsafe extern "C" fn(JoystickId) -> Gamepad>,
     SDL_CloseGamepad: Option<unsafe extern "C" fn(Gamepad)>,
-    SDL_GetGamepadName: Option<unsafe extern "C" fn(Gamepad) -> *const c_char>,
-    SDL_GetGamepadVendor: Option<unsafe extern "C" fn(Gamepad) -> u16>,
+    SDL_GetGamepadNameForID: Option<unsafe extern "C" fn(JoystickId) -> *const c_char>,
+    SDL_GetGamepadVendorForID: Option<unsafe extern "C" fn(JoystickId) -> u16>,
+    SDL_GetRealGamepadTypeForID: Option<unsafe extern "C" fn(JoystickId) -> c_int>,
     SDL_GetGamepadProperties: Option<unsafe extern "C" fn(Gamepad) -> PropertiesId>,
     SDL_GetBooleanProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, bool) -> bool>,
     SDL_GetGamepadAxis: Option<unsafe extern "C" fn(Gamepad, c_int) -> i16>,
@@ -275,6 +277,9 @@ struct Api {
     SDL_SetWindowSize: Option<unsafe extern "C" fn(Window, c_int, c_int) -> bool>,
     SDL_GetWindowSizeInPixels: Option<unsafe extern "C" fn(Window, *mut c_int, *mut c_int) -> bool>,
     SDL_GetWindowPosition: Option<unsafe extern "C" fn(Window, *mut c_int, *mut c_int) -> bool>,
+    SDL_GetWindowBordersSize: Option<
+        unsafe extern "C" fn(Window, *mut c_int, *mut c_int, *mut c_int, *mut c_int) -> bool,
+    >,
     SDL_SetWindowPosition: Option<unsafe extern "C" fn(Window, c_int, c_int) -> bool>,
     SDL_SetWindowOpacity: Option<unsafe extern "C" fn(Window, f32) -> bool>,
     SDL_GetWindowOpacity: Option<unsafe extern "C" fn(Window) -> f32>,
@@ -514,8 +519,9 @@ fn api() -> Option<&'static Api> {
             SDL_GetGamepads,
             SDL_OpenGamepad,
             SDL_CloseGamepad,
-            SDL_GetGamepadName,
-            SDL_GetGamepadVendor,
+            SDL_GetGamepadNameForID,
+            SDL_GetGamepadVendorForID,
+            SDL_GetRealGamepadTypeForID,
             SDL_GetGamepadProperties,
             SDL_GetBooleanProperty,
             SDL_GetGamepadAxis,
@@ -534,6 +540,7 @@ fn api() -> Option<&'static Api> {
             SDL_SetWindowSize,
             SDL_GetWindowSizeInPixels,
             SDL_GetWindowPosition,
+            SDL_GetWindowBordersSize,
             SDL_SetWindowPosition,
             SDL_SetWindowOpacity,
             SDL_GetWindowOpacity,
@@ -1169,35 +1176,56 @@ pub unsafe fn close_gamepad(gamepad: Gamepad) {
     }
 }
 
-/// A gamepad's display name, or empty.
-///
-/// # Safety
-///
-/// As [`close_gamepad`].
-pub unsafe fn gamepad_name(gamepad: Gamepad) -> String {
-    let Some(get) = api().and_then(|a| a.SDL_GetGamepadName) else {
-        return String::new();
-    };
-    // SAFETY: the caller's obligation; SDL owns the NUL-terminated string.
-    let text = unsafe { get(gamepad) };
-    if text.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(text) }
-            .to_string_lossy()
-            .into_owned()
-    }
+/// SDL's `SDL_GamepadType`: the hardware family a gamepad belongs to.
+pub mod gamepad_type {
+    pub const UNKNOWN: i32 = 0;
+    pub const STANDARD: i32 = 1;
+    pub const XBOX360: i32 = 2;
+    pub const XBOXONE: i32 = 3;
+    pub const PS3: i32 = 4;
+    pub const PS4: i32 = 5;
+    pub const PS5: i32 = 6;
+    pub const NINTENDO_SWITCH_PRO: i32 = 7;
+    pub const NINTENDO_SWITCH_JOYCON_LEFT: i32 = 8;
+    pub const NINTENDO_SWITCH_JOYCON_RIGHT: i32 = 9;
+    pub const NINTENDO_SWITCH_JOYCON_PAIR: i32 = 10;
+    pub const GAMECUBE: i32 = 11;
 }
 
-/// A gamepad's USB vendor id, or zero when SDL does not know it.
-///
-/// # Safety
-///
-/// As [`close_gamepad`].
-pub unsafe fn gamepad_vendor(gamepad: Gamepad) -> u16 {
-    match api().and_then(|a| a.SDL_GetGamepadVendor) {
-        Some(get) => unsafe { get(gamepad) },
-        None => 0,
+/// What SDL knows about an attached gamepad without opening it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GamepadIdentity {
+    pub name: String,
+    pub vendor: u16,
+    /// The [`gamepad_type`] of the hardware, ignoring any mapping override.
+    pub real_type: i32,
+}
+
+/// Identify `id`, one of [`gamepads`], without opening it.
+pub fn gamepad_identity(id: JoystickId) -> GamepadIdentity {
+    let api = api();
+    let name = api
+        .and_then(|a| a.SDL_GetGamepadNameForID)
+        // SAFETY: SDL accepts any instance id and owns the returned string.
+        .map(|get| unsafe { get(id) })
+        .filter(|text| !text.is_null())
+        .map(|text| {
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_default();
+    // SAFETY: both accept any instance id and answer zero for an unknown one.
+    let vendor = api
+        .and_then(|a| a.SDL_GetGamepadVendorForID)
+        .map_or(0, |get| unsafe { get(id) });
+    let real_type = api
+        .and_then(|a| a.SDL_GetRealGamepadTypeForID)
+        .map_or(gamepad_type::UNKNOWN, |get| unsafe { get(id) });
+    GamepadIdentity {
+        name,
+        vendor,
+        real_type,
     }
 }
 
@@ -1884,6 +1912,18 @@ pub mod video {
         };
         // SAFETY: a window this crate created.
         unsafe { f(window) }
+    }
+
+    /// Cocoa can recognize a zoomed frame even without SDL's maximize flag.
+    pub fn window_is_zoomed(window: Window) -> bool {
+        if window_flags(window) & flags::MAXIMIZED != 0 {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if crate::cocoa::is_zoomed(window) {
+            return true;
+        }
+        false
     }
 
     /// `SDL_GLAttr`, in declaration order - the enum has no assigned values, so
@@ -4371,6 +4411,18 @@ pub mod video {
         unsafe { f(window, &mut w, &mut h) }.then_some((w, h))
     }
 
+    /// The host decoration insets, in top, left, bottom, right order.
+    pub fn window_borders(window: Window) -> Option<(i32, i32, i32, i32)> {
+        if crate::desktop::owns(window) {
+            return Some((0, 0, 0, 0));
+        }
+        let get = api()?.SDL_GetWindowBordersSize?;
+        let (mut top, mut left, mut bottom, mut right) = (0, 0, 0, 0);
+        // SAFETY: a window and four writable ints.
+        unsafe { get(window, &mut top, &mut left, &mut bottom, &mut right) }
+            .then_some((top, left, bottom, right))
+    }
+
     pub fn set_window_size(window: Window, width: i32, height: i32) -> bool {
         let done = match crate::desktop::set_window_size(window, width, height) {
             Some(done) => done,
@@ -4643,6 +4695,19 @@ pub mod video {
         (!context.is_null()).then_some(context)
     }
 
+    /// A context sharing every object with `share` that can be made current on
+    /// `window`, at the given version and profile; see [`egl::create_shared`].
+    pub fn gl_create_shared_context(
+        window: Window,
+        share: GlContext,
+        version: Option<(i32, i32, i32)>,
+    ) -> Result<GlContext, String> {
+        match host_is_x11() && !egl::in_use() {
+            true => crate::glx::create_shared(window, share, version),
+            false => egl::create_shared(share, version),
+        }
+    }
+
     pub fn gl_destroy_context(context: GlContext) {
         let Some(f) = api().and_then(|a| a.SDL_GL_DestroyContext) else {
             return;
@@ -4857,6 +4922,11 @@ pub mod video {
             // SAFETY: no arguments; both answer null before a GL window exists.
             let (display, config) = unsafe { (display(), config()) };
             (!display.is_null()).then_some((display, config))
+        }
+
+        /// Whether SDL's GL is EGL-backed, once it has made a GL window.
+        pub(super) fn in_use() -> bool {
+            display_and_config().is_some()
         }
 
         /// Whether `current` - the SDL context current on this thread - is an
@@ -6081,7 +6151,13 @@ pub mod video {
     /// X11's live display and native window handle. Borrowed from SDL; do
     /// not close the display, and finish host requests before destroying SDL.
     pub(crate) fn x11_native_window(window: Window) -> Option<(*mut c_void, u64)> {
-        if !is_x11() {
+        is_x11().then(|| host_x11_window(window)).flatten()
+    }
+
+    /// As [`x11_native_window`], also for the host windows a virtual desktop
+    /// leaves to SDL.
+    pub(crate) fn host_x11_window(window: Window) -> Option<(*mut c_void, u64)> {
+        if !host_is_x11() || crate::desktop::owns(window) {
             return None;
         }
         let api = api()?;

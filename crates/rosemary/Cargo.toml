@@ -46,14 +46,13 @@ libc.workspace = true
 static_init.workspace = true
 clap = { version = "4", features = ["derive"] }
 iced-x86 = "1"
-microlift = { git = "https://github.com/nunreasonable/microlift", features = ["disasm", "runtime"], rev = "466fe27724e971604fc761dab67e7bb043df6a66" }
+microlift = { git = "https://github.com/microlift/microlift", features = ["disasm", "runtime"], rev = "81782761af68cd6272336cd6724ee82ae9331aff" }
 # `override` feature disabled on macOS for now because it has a bug where it improperly sets `_malloc_fork` info,
-# causing child processes to get their memory allocator corrupted. On OpenBSD, C thread-locals are emulated
-# through `malloc`, so mimalloc taking a lock as `malloc` recurses until the stack runs out.
-[target.'cfg(any(target_os = "macos", target_os = "openbsd"))'.dependencies]
+# causing child processes to get their memory allocator corrupted.
+[target.'cfg(target_os = "macos")'.dependencies]
 mimalloc = "0.1.52"
 
-[target.'cfg(not(any(target_os = "macos", target_os = "openbsd")))'.dependencies]
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 mimalloc = { version = "0.1.52", features = ["override"] }
 
 [dev-dependencies]
