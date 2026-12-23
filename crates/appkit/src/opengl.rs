@@ -2250,12 +2250,6 @@ fn present(receiver: Id) {
             sdl3::video::gl_current_context(),
         );
     }
-    if !context.view.is_null() {
-        crate::backing::opengl_flushed(window, context.view);
-    }
-    if let Some(above) = crate::backing::above_opengl(window) {
-        chrome_blit::draw_above(window, &above);
-    }
     chrome_blit::draw(window);
     if bound {
         chrome_blit::mask_outside_logical_frame(drawable_window(context), window);
@@ -2476,7 +2470,7 @@ mod chrome_blit {
     use std::cell::RefCell;
     use std::ffi::{CStr, c_void};
 
-    use crate::backing::{AboveOpenGl, Rect};
+    use crate::backing::Rect;
 
     const READ_FRAMEBUFFER: u32 = 0x8CA8;
     const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
@@ -2922,39 +2916,6 @@ mod chrome_blit {
                     height,
                 );
             }
-        }
-    }
-
-    /// Draw what is stacked above `window`'s OpenGL view into the current
-    /// context's default framebuffer.
-    pub(super) fn draw_above(window: sdl3::Window, above: &AboveOpenGl) {
-        let context = sdl3::video::gl_current_context();
-        if context.is_null() {
-            return;
-        }
-        let Some((_, height)) = sdl3::video::window_size_in_pixels(window) else {
-            return;
-        };
-        let Some(gl) = gl() else {
-            return;
-        };
-        let store = &above.store;
-        let image = Image {
-            pixels: &store.pixels,
-            width: store.width,
-            height: store.height,
-            generation: store.instance(),
-        };
-        // SAFETY: a current context, and entry points of its GL.
-        unsafe {
-            blit(
-                gl,
-                (context as usize, Drawn::AboveView),
-                image,
-                store.origin,
-                &above.covered,
-                height,
-            );
         }
     }
 
