@@ -43,15 +43,15 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked --release --package rosemary --bin rosemary --target x86_64-unknown-linux-gnu
-          strip target/x86_64_unknown_linux_gnu/release/rosemary
-          ls -lh target/x86_64_unknown_linux_gnu/release/rosemary
-          file target/x86_64_unknown_linux_gnu/release/rosemary
-          ldd target/x86_64_unknown_linux_gnu/release/rosemary
-          sha256sum target/x86_64_unknown_linux_gnu/release/rosemary
+          strip target/x86_64-unknown-linux-gnu/release/rosemary
+          ls -lh target/x86_64-unknown-linux-gnu/release/rosemary
+          file target/x86_64-unknown-linux-gnu/release/rosemary
+          ldd target/x86_64-unknown-linux-gnu/release/rosemary
+          sha256sum target/x86_64-unknown-linux-gnu/release/rosemary
 
       - name: Upload native binary
         uses: actions/upload-artifact@v7
         with:
           name: rosemary-ginrose-fedora44-znver4
-          path: target/x86_64_unknown_linux_gnu/release/rosemary
+          path: target/x86_64-unknown-linux-gnu/release/rosemary
           if-no-files-found: error
